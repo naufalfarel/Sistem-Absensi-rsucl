@@ -101,9 +101,13 @@ export function NotificationsPage({ onUpdateCount, onNavigate, userRole = 'emplo
     const text = `${type} ${title} ${body}`;
 
     if (userRole === 'pj_bagian') {
-      // Jika notifikasi staf yang membutuhkan persetujuan PJ
-      if (text.includes('staf') || text.includes('mengajukan') || text.includes('persetujuan') || text.includes('permohonan staf')) {
+      // Jika notifikasi staf yang membutuhkan persetujuan/konfirmasi PJ
+      if (text.includes('staf') || text.includes('mengajukan') || text.includes('persetujuan') || text.includes('permohonan staf') || text.includes('konfirmasi anda')) {
         if (text.includes('cuti') || text.includes('lembur')) {
+          onNavigate('approvals');
+          return;
+        }
+        if ((text.includes('resign') || text.includes('pengunduran') || type === 'resignation') && !text.includes('diri anda')) {
           onNavigate('approvals');
           return;
         }
@@ -116,7 +120,7 @@ export function NotificationsPage({ onUpdateCount, onNavigate, userRole = 'emplo
       } else if (text.includes('lembur') || type === 'overtime') {
         onNavigate('overtime_personal');
       } else if (text.includes('tugas') || type.includes('assignment')) {
-        onNavigate('leave');
+        onNavigate('assignment');
       } else if (text.includes('shift') || text.includes('jadwal') || type === 'schedule') {
         onNavigate('shift');
 

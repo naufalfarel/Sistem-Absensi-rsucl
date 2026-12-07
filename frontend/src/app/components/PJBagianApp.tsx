@@ -69,7 +69,7 @@ export function PJBagianApp({ onLogout, user: propUser }: PJBagianAppProps) {
         setPendingOvertimeCount(otRes.data.length);
       }
 
-      const resignRes = await resignationApi.list();
+      const resignRes = await resignationApi.list({ status: 'pending', per_page: 100 });
       if (resignRes.success) {
         setPendingResignationCount(resignRes.data.filter(r => r.pj_status === 'pending' && r.status === 'pending').length);
       }

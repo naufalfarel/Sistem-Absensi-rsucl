@@ -1,6 +1,6 @@
-import React, { useRef } from 'react';
-import { X, Printer } from 'lucide-react';
-import { AssignmentLetter } from '../../../services/api';
+import React, { useRef, useState } from 'react';
+import { X, Printer, FileDown } from 'lucide-react';
+import { assignmentLetterApi, AssignmentLetter } from '../../../services/api';
 import logoRSUCL from '../../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
 import logoKars from '../../../imports/logo_kars.png';
 import qrDirRsImg from '../../../imports/qr_direktur_rs_cempaka_lima.png';
@@ -12,14 +12,24 @@ const MONTHS_ID = [
   'Juli','Agustus','September','Oktober','November','Desember'
 ];
 
+// ── Parse tanggal lokal tanpa geser hari akibat UTC midnight ──────────
+export function parseLocalDate(dateStr: string | null | undefined): Date | null {
+  if (!dateStr) return null;
+  const isoDateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (isoDateOnly) {
+    return new Date(Number(isoDateOnly[1]), Number(isoDateOnly[2]) - 1, Number(isoDateOnly[3]));
+  }
+  const d = new Date(dateStr);
+  return isNaN(d.getTime()) ? null : d;
+}
+
 // ── Format tanggal panjang ────────────────────────────────────────────
 function formatLongDate(dateStr: string | null | undefined): string {
   if (!dateStr) return '-';
-  try {
-    const d = new Date(dateStr);
-    const hari = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'][d.getDay()];
-    return `${hari}, ${d.getDate()} ${MONTHS_ID[d.getMonth()]} ${d.getFullYear()}`;
-  } catch { return dateStr; }
+  const d = parseLocalDate(dateStr);
+  if (!d) return dateStr;
+  const hari = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'][d.getDay()];
+  return `${hari}, ${d.getDate()} ${MONTHS_ID[d.getMonth()]} ${d.getFullYear()}`;
 }
 
 // ── Director Config ───────────────────────────────────────────────────
@@ -46,22 +56,39 @@ const DIRECTORS = {
 interface SuratTugasModalProps {
   letter: AssignmentLetter;
   onClose: () => void;
+  onDownload?: (letter: AssignmentLetter) => void | Promise<void>;
 }
 
-export default function SuratTugasModal({ letter, onClose }: SuratTugasModalProps) {
+export default function SuratTugasModal({ letter, onClose, onDownload }: SuratTugasModalProps) {
   const printRef = useRef<HTMLDivElement>(null);
+  const [downloading, setDownloading] = useState(false);
 
   const dirType = (letter.director_type ?? 'rs_director') as keyof typeof DIRECTORS;
   const dir = DIRECTORS[dirType];
   const employees = letter.assigned_employees ?? [];
 
   // Tanggal surat
-  const suratDate = letter.letter_date
-    ? (() => {
-        const d = new Date(letter.letter_date);
-        return `${dir.city}, ${d.getDate()} ${MONTHS_ID[d.getMonth()]} ${d.getFullYear()}`;
-      })()
+  const parsedLetterDate = parseLocalDate(letter.letter_date);
+  const suratDate = parsedLetterDate
+    ? `${dir.city}, ${parsedLetterDate.getDate()} ${MONTHS_ID[parsedLetterDate.getMonth()]} ${parsedLetterDate.getFullYear()}`
     : formatLongDate(letter.start_date);
+
+  const handleDownloadClick = async () => {
+    if (downloading) return;
+    setDownloading(true);
+    try {
+      if (onDownload) {
+        await onDownload(letter);
+      } else {
+        await assignmentLetterApi.downloadFile(letter.id);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunduh file surat tugas.';
+      alert(msg);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const handlePrint = () => {
     const printContents = printRef.current?.innerHTML ?? '';
@@ -117,8 +144,15 @@ export default function SuratTugasModal({ letter, onClose }: SuratTugasModalProp
           </div>
           <div className="flex items-center gap-2">
             <button
+              onClick={handleDownloadClick}
+              disabled={downloading}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-xl text-[12px] font-bold transition-all cursor-pointer"
+            >
+              <FileDown size={14} /> {downloading ? 'Mengunduh...' : 'Unduh Surat'}
+            </button>
+            <button
               onClick={handlePrint}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-green-600 hover:bg-green-700 text-white rounded-xl text-[12px] font-bold transition-all"
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-green-600 hover:bg-green-700 text-white rounded-xl text-[12px] font-bold transition-all cursor-pointer"
             >
               <Printer size={14} /> Cetak Surat
             </button>

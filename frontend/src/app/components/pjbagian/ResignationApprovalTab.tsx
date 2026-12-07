@@ -17,19 +17,37 @@ export function ResignationApprovalTab({ user, onUpdateCount }: ResignationAppro
   const [filter, setFilter] = useState('Menunggu');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMonth, setFilterMonth] = useState<number>(0);
-  const [filterYear, setFilterYear]   = useState<number>(new Date().getFullYear());
+  const [filterYear, setFilterYear]   = useState<number>(0); // 0 = Semua Tahun (agar pengajuan akhir tahun dengan tanggal efektif tahun berikutnya tetap tampil)
   const [confirmModal, setConfirmModal] = useState<{ id: number; action: 'approve' | 'reject'; name: string } | null>(null);
   const [pjNote, setPjNote] = useState('');
   const [loading, setLoading] = useState(false);
   const { logoUrl } = useAuth();
 
+  const parseLocalDate = (dateStr?: string | null): Date | null => {
+    if (!dateStr) return null;
+    const clean = dateStr.includes('T') ? dateStr.split('T')[0] : dateStr;
+    const parts = clean.split('-');
+    if (parts.length === 3) {
+      return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    }
+    const parsed = new Date(dateStr);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  };
+
   const loadRequests = async () => {
     setLoading(true);
     try {
-      const res = await resignationApi.list();
-      if (res.success) {
-        setRequests(res.data);
-      }
+      const items: ResignationRequest[] = [];
+      let page = 1;
+      let lastPage = 1;
+      do {
+        const res = await resignationApi.list({ page, per_page: 100 });
+        if (!res.success) break;
+        items.push(...res.data);
+        lastPage = Math.max(1, res.meta?.last_page ?? 1);
+        page += 1;
+      } while (page <= lastPage);
+      setRequests(items);
     } catch (err) {
       console.error("Gagal memuat pengajuan resign staf:", err);
     } finally {
@@ -51,8 +69,8 @@ export function ResignationApprovalTab({ user, onUpdateCount }: ResignationAppro
       (r.employee?.user?.name && r.employee.user.name.toLowerCase().includes(searchQuery.toLowerCase())) ||
       (r.employee?.nik_ktp && r.employee.nik_ktp.includes(searchQuery));
 
-    if (r.effective_date) {
-      const d = new Date(r.effective_date);
+    const d = parseLocalDate(r.effective_date);
+    if (d) {
       if (filterMonth > 0 && d.getMonth() + 1 !== filterMonth) return false;
       if (filterYear > 0 && d.getFullYear() !== filterYear) return false;
     }
@@ -69,7 +87,7 @@ export function ResignationApprovalTab({ user, onUpdateCount }: ResignationAppro
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
-      alert(err?.message ?? 'Gagal memproses permohonan.');
+      alert(err?.data?.message || err?.message || 'Gagal memproses permohonan.');
     } finally {
       setConfirmModal(null);
       setPjNote('');
@@ -77,8 +95,8 @@ export function ResignationApprovalTab({ user, onUpdateCount }: ResignationAppro
   };
 
   const formatDate = (dateStr: string) => {
-    if (!dateStr) return '';
-    const date = new Date(dateStr);
+    const date = parseLocalDate(dateStr);
+    if (!date) return '';
     const months = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
     return `${date.getDate()} ${months[date.getMonth()]} ${date.getFullYear()}`;
   };
@@ -115,6 +133,7 @@ export function ResignationApprovalTab({ user, onUpdateCount }: ResignationAppro
         month={filterMonth}
         year={filterYear}
         showAllMonthsOption={true}
+        showAllYearsOption={true}
         onMonthChange={setFilterMonth}
         onYearChange={setFilterYear}
       />

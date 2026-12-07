@@ -11,18 +11,21 @@ import {
   Trash2,
   Printer,
   X,
+  ImagePlus,
+  UploadCloud,
+  UserCheck,
 } from 'lucide-react';
 import {
   assignmentLetterApi,
   AssignmentLetter,
   AssignedEmployee,
+  AssignableUser,
   departmentApi,
   DepartmentModel,
-  employeeApi,
-  Employee,
 } from '../../../services/api';
 import { MonthYearDeptFilter } from '../ui/MonthYearDeptFilter';
-import SuratTugasModal from './SuratTugasModal';
+import SuratTugasModal, { parseLocalDate } from './SuratTugasModal';
+import AssignmentLetterPage, { UploadAssignmentReportModal } from '../AssignmentLetterPage';
 
 // ── Bulan Romawi ──────────────────────────────────────────────────────
 const ROMAN_MONTHS = ['I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII'];
@@ -33,11 +36,21 @@ const DIRECTORS = {
   pt_director: { label: 'Direktur PT', codeStr: 'PTCLU' },
 } as const;
 
+function formatRoleBadge(role?: string | null): string {
+  switch (role) {
+    case 'super_admin': return 'Super Admin';
+    case 'admin':       return 'Admin';
+    case 'pj_bagian':   return 'PJ Bagian';
+    default:            return 'Pegawai';
+  }
+}
+
 // ── Preview nomor surat ───────────────────────────────────────────────
 function previewLetterNumber(seq: string, dirType: keyof typeof DIRECTORS, dateStr: string): string {
   if (!seq || !dateStr) return 'XXX/STU/DIR/CODE/BLN/TAHUN';
   const seqPad = String(seq).padStart(3, '0');
-  const d = new Date(dateStr);
+  const d = parseLocalDate(dateStr);
+  if (!d) return 'XXX/STU/DIR/CODE/BLN/TAHUN';
   const bulan = ROMAN_MONTHS[d.getMonth()];
   const tahun = d.getFullYear();
   const code  = DIRECTORS[dirType].codeStr;
@@ -47,35 +60,43 @@ function previewLetterNumber(seq: string, dirType: keyof typeof DIRECTORS, dateS
 // ── Format tanggal ────────────────────────────────────────────────────
 function formatDate(dateStr: string) {
   if (!dateStr) return '-';
-  try { return new Date(dateStr).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }); }
-  catch { return dateStr; }
+  const d = parseLocalDate(dateStr);
+  if (!d) return dateStr;
+  return d.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
 export default function AssignmentLetterTab() {
+  // ── Sub-Tab Mode (Semua Surat Tugas vs Surat Tugas Saya) ──────────
+  const [activeSubTab, setActiveSubTab] = useState<'all' | 'mine'>('all');
+  const [personalActiveCount, setPersonalActiveCount] = useState<number>(0);
+
   // ── Data ──────────────────────────────────────────────────────────
   const [letters, setLetters]       = useState<AssignmentLetter[]>([]);
   const [departments, setDepartments] = useState<DepartmentModel[]>([]);
-  const [allEmployees, setAllEmployees] = useState<Employee[]>([]);
+  const [assignableUsers, setAssignableUsers] = useState<AssignableUser[]>([]);
   const [loading, setLoading]       = useState(true);
   const [meta, setMeta]             = useState({ current_page: 1, last_page: 1, total: 0 });
 
   // ── Filters ───────────────────────────────────────────────────────
   const [statusFilter, setStatusFilter] = useState('all');
   const [deptFilter, setDeptFilter]   = useState('');
+  const [userFilter, setUserFilter]   = useState<string>('');
   const [search, setSearch]           = useState('');
   const [startDate, setStartDate]     = useState('');
   const [endDate, setEndDate]         = useState('');
   const [currentPage, setCurrentPage] = useState(1);
-  const [filterMonth, setFilterMonth] = useState<number>(new Date().getMonth() + 1);
-  const [filterYear, setFilterYear]   = useState<number>(new Date().getFullYear());
+  const [filterMonth, setFilterMonth] = useState<number>(0);
+  const [filterYear, setFilterYear]   = useState<number>(0);
 
-  // ── Review Modal ──────────────────────────────────────────────────
+  // ── Review & Report Modals ────────────────────────────────────────
   const [selectedLetter, setSelectedLetter] = useState<AssignmentLetter | null>(null);
   const [adminNote, setAdminNote]       = useState('');
   const [replyDocumentFile, setReplyDocumentFile] = useState<File | null>(null);
   const [actionType, setActionType]     = useState<'approve' | 'reject' | null>(null);
   const [reviewLoading, setReviewLoading] = useState(false);
   const [modalError, setModalError]     = useState('');
+  const [reportLetter, setReportLetter] = useState<AssignmentLetter | null>(null);
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
 
   // ── Preview Surat Tugas Digital ───────────────────────────────────
   const [previewLetter, setPreviewLetter] = useState<AssignmentLetter | null>(null);
@@ -95,17 +116,30 @@ export default function AssignmentLetterTab() {
   const [travelTime, setTravelTime]       = useState('');
   const [travelPlace, setTravelPlace]     = useState('');
   const [adminCreateNote, setAdminCreateNote] = useState('');
+  const [officialDocFile, setOfficialDocFile] = useState<File | null>(null);
 
-  // Assigned employees
+  // Assigned users (pegawai, PJ, admin, super admin)
   const [assignedEmployees, setAssignedEmployees] = useState<AssignedEmployee[]>([
-    { name: '', unit_kerja: '', jabatan: '', employee_id: null },
+    { name: '', unit_kerja: '', jabatan: '', employee_id: null, user_id: null, role: null },
   ]);
   const [activeEmployeeSearchRow, setActiveEmployeeSearchRow] = useState<number | null>(null);
 
   // ── Load data ─────────────────────────────────────────────────────
+  const loadPersonalCount = () => {
+    assignmentLetterApi
+      .list({ personal: true })
+      .then(r => {
+        if (r.success) {
+          setPersonalActiveCount(r.data.filter(l => l.status === 'approved').length);
+        }
+      })
+      .catch(console.error);
+  };
+
   useEffect(() => {
     departmentApi.list().then(r => { if (r.success) setDepartments(r.data); }).catch(console.error);
-    employeeApi.list().then(r => { if (r.success) setAllEmployees(r.data); }).catch(console.error);
+    assignmentLetterApi.assignableUsers().then(r => { if (r.success) setAssignableUsers(r.data); }).catch(console.error);
+    loadPersonalCount();
   }, []);
 
   // ── Fetch letters ─────────────────────────────────────────────────
@@ -113,8 +147,13 @@ export default function AssignmentLetterTab() {
     setLoading(true);
     try {
       const res = await assignmentLetterApi.list({
-        status: statusFilter, start_date: startDate, end_date: endDate,
-        department_id: deptFilter, search: search.trim(), page: currentPage,
+        status: statusFilter,
+        start_date: startDate,
+        end_date: endDate,
+        department_id: deptFilter,
+        user_id: userFilter ? Number(userFilter) : undefined,
+        search: search.trim(),
+        page: currentPage,
       });
       if (res.success) {
         setLetters(res.data);
@@ -123,9 +162,22 @@ export default function AssignmentLetterTab() {
     } catch (err) { console.error(err); }
     finally { setLoading(false); }
   };
-  useEffect(() => { loadLetters(); }, [statusFilter, deptFilter, startDate, endDate, currentPage]);
+  useEffect(() => { loadLetters(); }, [statusFilter, deptFilter, userFilter, startDate, endDate, currentPage]);
 
-  // ── Review ────────────────────────────────────────────────────────
+  // ── Review & Download ─────────────────────────────────────────────
+  const handleDownloadLetter = async (letter: AssignmentLetter) => {
+    if (downloadingId === letter.id) return;
+    setDownloadingId(letter.id);
+    try {
+      await assignmentLetterApi.downloadFile(letter.id);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunduh file surat tugas.';
+      alert(msg);
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
   const handleReviewAction = async () => {
     if (!selectedLetter || !actionType) return;
     if (actionType === 'reject' && !adminNote.trim()) { setModalError('Alasan penolakan wajib diisi.'); return; }
@@ -134,7 +186,14 @@ export default function AssignmentLetterTab() {
       const res = actionType === 'approve'
         ? await assignmentLetterApi.approve(selectedLetter.id, adminNote.trim() || undefined, replyDocumentFile)
         : await assignmentLetterApi.reject(selectedLetter.id, adminNote.trim());
-      if (res.success) { setSelectedLetter(null); setAdminNote(''); setReplyDocumentFile(null); setActionType(null); loadLetters(); }
+      if (res.success) {
+        setSelectedLetter(null);
+        setAdminNote('');
+        setReplyDocumentFile(null);
+        setActionType(null);
+        loadLetters();
+        loadPersonalCount();
+      }
     } catch (err: any) { setModalError(err?.message ?? 'Gagal memproses.'); }
     finally { setReviewLoading(false); }
   };
@@ -143,13 +202,13 @@ export default function AssignmentLetterTab() {
     if (!window.confirm('Yakin ingin menghapus surat tugas ini?')) return;
     try {
       const res = await assignmentLetterApi.delete(id);
-      if (res.success) { alert('Surat tugas berhasil dihapus.'); loadLetters(); }
+      if (res.success) { alert('Surat tugas berhasil dihapus.'); loadLetters(); loadPersonalCount(); }
     } catch (err: any) { alert(err?.message ?? 'Gagal menghapus.'); }
   };
 
-  // ── Employee row helpers ──────────────────────────────────────────
+  // ── Assigned user row helpers ─────────────────────────────────────
   const addEmployeeRow = () =>
-    setAssignedEmployees(prev => [...prev, { name: '', unit_kerja: '', jabatan: '', employee_id: null }]);
+    setAssignedEmployees(prev => [...prev, { name: '', unit_kerja: '', jabatan: '', employee_id: null, user_id: null, role: null }]);
 
   const removeEmployeeRow = (idx: number) =>
     setAssignedEmployees(prev => prev.filter((_, i) => i !== idx));
@@ -157,35 +216,37 @@ export default function AssignmentLetterTab() {
   const updateEmpField = (idx: number, field: keyof AssignedEmployee, val: string | number | null) =>
     setAssignedEmployees(prev => { const n = [...prev]; (n[idx] as any)[field] = val; return n; });
 
-  // Called when user types in datalist input — match by name to auto-fill
   const handleEmpNameChange = (idx: number, val: string) => {
     const normalizedName = val.trim().toLocaleLowerCase('id-ID');
-    const found = allEmployees.find(ae => ae.name?.trim().toLocaleLowerCase('id-ID') === normalizedName);
+    const found = assignableUsers.find(au => au.name?.trim().toLocaleLowerCase('id-ID') === normalizedName);
     setAssignedEmployees(prev => {
       const n = [...prev];
       if (found) {
         n[idx] = {
-          employee_id: found.id,
+          employee_id: found.employee_id,
+          user_id: found.user_id,
+          role: found.role,
           name: found.name,
-          unit_kerja: found.department ?? '',
-          jabatan: found.position ?? '',
+          unit_kerja: found.unit_kerja ?? '',
+          jabatan: found.jabatan ?? '',
         };
       } else {
-        n[idx] = { ...n[idx], name: val, employee_id: null };
+        n[idx] = { ...n[idx], name: val, employee_id: null, user_id: null, role: null };
       }
       return n;
     });
   };
 
-  // Pencarian hanya mencocokkan nama pegawai; unit dan jabatan adalah informasi pendukung.
-  const selectEmployee = (idx: number, employee: Employee) => {
+  const selectEmployee = (idx: number, assignableUser: AssignableUser) => {
     setAssignedEmployees(prev => {
       const next = [...prev];
       next[idx] = {
-        employee_id: employee.id,
-        name: employee.name,
-        unit_kerja: employee.department ?? '',
-        jabatan: employee.position ?? '',
+        employee_id: assignableUser.employee_id,
+        user_id: assignableUser.user_id,
+        role: assignableUser.role,
+        name: assignableUser.name,
+        unit_kerja: assignableUser.unit_kerja ?? '',
+        jabatan: assignableUser.jabatan ?? '',
       };
       return next;
     });
@@ -194,10 +255,15 @@ export default function AssignmentLetterTab() {
 
   const getEmployeeSuggestions = (query: string) => {
     const normalizedQuery = query.trim().toLocaleLowerCase('id-ID');
-    return allEmployees
-      .filter(employee => employee.name && employee.name.toLocaleLowerCase('id-ID').includes(normalizedQuery))
+    return assignableUsers
+      .filter(u =>
+        u.name && (
+          u.name.toLocaleLowerCase('id-ID').includes(normalizedQuery) ||
+          formatRoleBadge(u.role).toLocaleLowerCase('id-ID').includes(normalizedQuery)
+        ),
+      )
       .sort((a, b) => a.name.localeCompare(b.name, 'id-ID'))
-      .slice(0, 10);
+      .slice(0, 12);
   };
 
   // ── Reset form ────────────────────────────────────────────────────
@@ -206,7 +272,8 @@ export default function AssignmentLetterTab() {
     setLetterSeq(''); setLetterDate(''); setLetterTitle('');
     setTravelPurpose(''); setTravelDate(''); setTravelTime(''); setTravelPlace('');
     setAdminCreateNote('');
-    setAssignedEmployees([{ name: '', unit_kerja: '', jabatan: '', employee_id: null }]);
+    setOfficialDocFile(null);
+    setAssignedEmployees([{ name: '', unit_kerja: '', jabatan: '', employee_id: null, user_id: null, role: null }]);
     setAdminCreateError('');
   };
 
@@ -218,14 +285,15 @@ export default function AssignmentLetterTab() {
       setAdminCreateError('Semua field bertanda (*) wajib diisi.'); return;
     }
     const validEmps = assignedEmployees.filter(e => e.name.trim());
-    if (validEmps.length === 0) { setAdminCreateError('Minimal satu pegawai harus diisi.'); return; }
-    const primaryEmpId = validEmps.find(e => e.employee_id)?.employee_id ?? null;
-    if (!primaryEmpId) { setAdminCreateError('Pilih minimal satu pegawai dari sistem agar notifikasi terkirim.'); return; }
+    if (validEmps.length === 0) { setAdminCreateError('Minimal satu user/pegawai harus diisi.'); return; }
+    const primaryTarget = validEmps.find(e => e.user_id || e.employee_id) ?? null;
+    if (!primaryTarget) { setAdminCreateError('Pilih minimal satu user (admin atau pegawai) dari sistem agar notifikasi terkirim.'); return; }
 
     setAdminCreateError(''); setAdminCreateSubmitting(true);
     try {
       const res = await assignmentLetterApi.createByAdmin({
-        employee_id: primaryEmpId as number,
+        user_id: primaryTarget.user_id ?? null,
+        employee_id: primaryTarget.employee_id ?? null,
         director_type: directorType,
         letter_number_seq: parseInt(letterSeq),
         letter_date: letterDate,
@@ -236,11 +304,13 @@ export default function AssignmentLetterTab() {
         travel_place: travelPlace.trim(),
         assigned_employees: validEmps,
         admin_note: adminCreateNote.trim() || undefined,
+        document: officialDocFile,
       });
       if (res.success) {
         setShowAdminCreateModal(false);
         resetAdminCreateForm();
         loadLetters();
+        loadPersonalCount();
         setPreviewLetter(res.data);
       }
     } catch (err: any) {
@@ -259,6 +329,7 @@ export default function AssignmentLetterTab() {
   };
 
   const checkOverlap = (target: AssignmentLetter) =>
+    target.employee_id != null &&
     letters.some(l =>
       l.employee_id === target.employee_id &&
       (l.status === 'approved' || l.status === 'completed') &&
@@ -275,10 +346,10 @@ export default function AssignmentLetterTab() {
     <div className="w-full" style={{ fontFamily: "'Inter', sans-serif" }}>
 
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
         <div>
           <h2 className="text-[17px] font-extrabold text-gray-800 tracking-tight">Manajemen Surat Tugas Dinas Luar</h2>
-          <p className="text-[11.5px] text-gray-500 mt-0.5">Terbitkan surat tugas digital langsung dari sistem — tanpa upload file.</p>
+          <p className="text-[11.5px] text-gray-500 mt-0.5">Terbitkan surat tugas resmi untuk Admin maupun Pegawai — lengkap dengan fitur unduh &amp; unggah laporan.</p>
         </div>
         <button onClick={() => setShowAdminCreateModal(true)}
           className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#16A34A] hover:bg-[#0d9240] text-white rounded-xl text-[12.5px] font-bold shadow-md shadow-green-100 hover:shadow-lg transition-all cursor-pointer">
@@ -286,14 +357,55 @@ export default function AssignmentLetterTab() {
         </button>
       </div>
 
+      {/* Sub-Tab Switcher: Semua Surat Tugas vs Surat Tugas Saya */}
+      <div className="flex items-center gap-2 mb-5 border-b border-gray-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('all')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-[12.5px] font-bold transition-all cursor-pointer ${
+            activeSubTab === 'all'
+              ? 'bg-[#16A34A] text-white shadow-sm'
+              : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'
+          }`}
+        >
+          <FileText size={14} /> Semua Surat Tugas
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('mine')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-[12.5px] font-bold transition-all cursor-pointer ${
+            activeSubTab === 'mine'
+              ? 'bg-[#16A34A] text-white shadow-sm'
+              : 'bg-white text-gray-600 border border-gray-200 hover:bg-gray-50'
+          }`}
+        >
+          <UserCheck size={14} /> Surat Tugas Saya
+          {personalActiveCount > 0 && (
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+              activeSubTab === 'mine' ? 'bg-white text-[#16A34A]' : 'bg-green-100 text-[#16A34A]'
+            }`}>
+              {personalActiveCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {activeSubTab === 'mine' ? (
+        <AssignmentLetterPage
+          embeddedAdminPersonal={true}
+          allowCreate={false}
+          onAssignedCountChange={setPersonalActiveCount}
+        />
+      ) : (
+      <>
       {/* Filter Bar */}
       <div className="bg-white rounded-3xl border border-gray-150 p-5 mb-6 shadow-xs space-y-4">
         <MonthYearDeptFilter
           month={filterMonth} year={filterYear} deptId={deptFilter} departments={departments}
-          showAllMonthsOption={true} embedded={true}
+          showAllMonthsOption={true} showAllYearsOption={true} embedded={true}
           onMonthChange={(m) => {
             setFilterMonth(m); setCurrentPage(1);
-            if (m > 0) {
+            if (m > 0 && filterYear > 0) {
               const mm = String(m).padStart(2, '0');
               const lastDay = new Date(filterYear, m, 0).getDate();
               setStartDate(`${filterYear}-${mm}-01`);
@@ -302,24 +414,36 @@ export default function AssignmentLetterTab() {
           }}
           onYearChange={(y) => {
             setFilterYear(y); setCurrentPage(1);
-            if (filterMonth > 0) {
+            if (filterMonth > 0 && y > 0) {
               const mm = String(filterMonth).padStart(2, '0');
               const lastDay = new Date(y, filterMonth, 0).getDate();
               setStartDate(`${y}-${mm}-01`);
               setEndDate(`${y}-${mm}-${String(lastDay).padStart(2, '0')}`);
-            }
+            } else { setStartDate(''); setEndDate(''); }
           }}
           onDeptChange={(d) => { setDeptFilter(d); setCurrentPage(1); }}
         />
         <form onSubmit={(e) => { e.preventDefault(); setCurrentPage(1); loadLetters(); }} className="space-y-4 pt-3 border-t border-gray-100">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
-              <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">Cari Nama / NIK KTP</label>
+              <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">Cari Nama / NIK / Judul</label>
               <div className="relative">
-                <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Ketik nama atau NIK KTP..."
+                <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Ketik nama, NIK, atau perihal..."
                   className="w-full pl-3 pr-9 py-2 border border-gray-200 rounded-xl text-[12px] focus:outline-none focus:border-[#16A34A] transition-all text-gray-800 placeholder:text-gray-300" />
                 <button type="submit" className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"><Search size={14} /></button>
               </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">User Ditugaskan</label>
+              <select value={userFilter} onChange={e => { setUserFilter(e.target.value); setCurrentPage(1); }}
+                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-[12px] focus:outline-none focus:border-[#16A34A] bg-white cursor-pointer font-semibold text-gray-700">
+                <option value="">Semua User</option>
+                {assignableUsers.map(u => (
+                  <option key={u.user_id} value={u.user_id}>
+                    {u.name} ({formatRoleBadge(u.role)})
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider mb-1.5">Status</label>
@@ -336,7 +460,7 @@ export default function AssignmentLetterTab() {
               <button type="submit" className="flex-1 py-2 bg-[#16A34A] hover:bg-[#0d9240] text-white rounded-xl text-[12px] font-bold shadow-xs transition-all cursor-pointer text-center">
                 Terapkan Filter
               </button>
-              <button type="button" onClick={() => { setSearch(''); setDeptFilter(''); setStatusFilter('all'); setStartDate(''); setEndDate(''); setFilterMonth(0); setCurrentPage(1); }}
+              <button type="button" onClick={() => { setSearch(''); setDeptFilter(''); setUserFilter(''); setStatusFilter('all'); setStartDate(''); setEndDate(''); setFilterMonth(0); setFilterYear(0); setCurrentPage(1); }}
                 className="px-3 py-2 border border-gray-200 text-gray-500 hover:bg-gray-50 rounded-xl text-[12px] font-bold transition-all cursor-pointer">
                 Reset
               </button>
@@ -385,15 +509,21 @@ export default function AssignmentLetterTab() {
                           {letter.employee?.profile_picture ? (
                             <img src={letter.employee.profile_picture} alt={letter.employee.name} className="w-9 h-9 rounded-full object-cover border border-gray-100" />
                           ) : (
-                            <div className="w-9 h-9 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center font-bold text-[13px] border border-gray-200">
-                              {letter.employee?.name ? letter.employee.name[0].toUpperCase() : 'E'}
+                            <div className="w-9 h-9 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center font-bold text-[13px] border border-gray-200">
+                              {(letter.employee?.name || letter.user?.name || letter.assigned_employees?.[0]?.name || 'U')[0].toUpperCase()}
                             </div>
                           )}
                           <div>
-                            <h4 className="font-bold text-gray-800 leading-tight">{letter.employee?.name}</h4>
-                            <p className="text-[10px] text-gray-400 mt-0.5 font-mono">NIK: {letter.employee?.nik_ktp}</p>
+                            <h4 className="font-bold text-gray-800 leading-tight">
+                              {letter.employee?.name || letter.user?.name || letter.assigned_employees?.[0]?.name || 'User Ditugaskan'}
+                            </h4>
+                            {(letter.employee?.nik_ktp || letter.user?.nik_ktp) && (
+                              <p className="text-[10px] text-gray-400 mt-0.5 font-mono">
+                                NIK: {letter.employee?.nik_ktp || letter.user?.nik_ktp}
+                              </p>
+                            )}
                             <span className="text-[9px] bg-slate-100 text-gray-500 px-2 py-0.5 rounded-md font-bold mt-1 inline-block">
-                              {letter.employee?.department || 'Umum'}
+                              {letter.employee?.department || letter.assigned_employees?.[0]?.unit_kerja || formatRoleBadge(letter.user?.role)}
                             </span>
                           </div>
                         </div>
@@ -411,8 +541,10 @@ export default function AssignmentLetterTab() {
                         {(letter.travel_purpose || letter.purpose) && (
                           <p className="text-[11px] text-gray-500 italic line-clamp-2">"{letter.travel_purpose || letter.purpose}"</p>
                         )}
-                        {letter.assigned_employees && letter.assigned_employees.length > 1 && (
-                          <p className="text-[10px] text-blue-600 font-semibold mt-1">+{letter.assigned_employees.length} pegawai ditugaskan</p>
+                        {letter.assigned_employees && letter.assigned_employees.length > 0 && (
+                          <p className="text-[10px] text-blue-600 font-semibold mt-1">
+                            Ditugaskan: {letter.assigned_employees.map(a => a.name).join(', ')}
+                          </p>
                         )}
                       </td>
                       <td className="py-4 px-4 whitespace-nowrap">
@@ -423,20 +555,23 @@ export default function AssignmentLetterTab() {
                         </div>
                       </td>
                       <td className="py-4 px-4">
-                        <div className="space-y-1.5 min-w-[140px]">
-                          {digital ? (
-                            <button onClick={() => setPreviewLetter(letter)}
-                              className="inline-flex items-center gap-1 text-[10.5px] font-bold text-blue-700 hover:underline bg-blue-50/60 border border-blue-150 px-2 py-0.5 rounded-lg">
-                              <Printer size={11} /> Lihat Surat Digital
-                            </button>
-                          ) : letter.document_url ? (
-                            <a href={letter.document_url} target="_blank" rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#16A34A] hover:underline bg-green-50/60 border border-green-150 px-2 py-0.5 rounded-lg">
-                              <FileDown size={11} /> Surat Tugas
-                            </a>
-                          ) : (
-                            <span className="text-[10px] text-gray-400 italic block">Dokumen belum ada</span>
-                          )}
+                        <div className="space-y-1.5 min-w-[150px]">
+                          <div className="flex flex-wrap gap-1.5">
+                            {digital && (
+                              <button type="button" onClick={() => setPreviewLetter(letter)}
+                                className="inline-flex items-center gap-1 text-[10.5px] font-bold text-blue-700 hover:underline bg-blue-50/60 border border-blue-150 px-2 py-0.5 rounded-lg cursor-pointer">
+                                <Printer size={11} /> Preview
+                              </button>
+                            )}
+                            {(letter.document_url || digital) ? (
+                              <button type="button" onClick={() => handleDownloadLetter(letter)} disabled={downloadingId === letter.id}
+                                className="inline-flex items-center gap-1 text-[10.5px] font-bold text-[#16A34A] hover:underline bg-green-50/60 border border-green-150 px-2 py-0.5 rounded-lg cursor-pointer disabled:opacity-60">
+                                <FileDown size={11} /> {downloadingId === letter.id ? 'Mengunduh...' : 'Unduh Surat'}
+                              </button>
+                            ) : (
+                              <span className="text-[10px] text-gray-400 italic block">Dokumen belum ada</span>
+                            )}
+                          </div>
                           {letter.attendance_proof_url && (
                             <a href={letter.attendance_proof_url} target="_blank" rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 text-[10.5px] font-bold text-blue-700 hover:underline bg-blue-50/60 border border-blue-150 px-2 py-0.5 rounded-lg block">
@@ -463,8 +598,8 @@ export default function AssignmentLetterTab() {
                         </div>
                       </td>
                       <td className="py-4 px-5 text-right">
-                        <div className="flex items-center justify-end gap-2">
-                          {letter.status === 'pending' && !digital ? (
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          {letter.status === 'pending' && !digital && (
                             <>
                               <button onClick={() => { setSelectedLetter(letter); setActionType('approve'); setAdminNote(''); setReplyDocumentFile(null); setModalError(''); }}
                                 className="px-3 py-1.5 bg-[#16A34A] hover:bg-[#0d9240] text-white rounded-xl text-[11px] font-bold shadow-xs transition-colors cursor-pointer">
@@ -475,13 +610,23 @@ export default function AssignmentLetterTab() {
                                 Tolak
                               </button>
                             </>
-                          ) : digital ? (
-                            <button onClick={() => setPreviewLetter(letter)}
-                              className="px-3 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1">
-                              <Printer size={13} /> Cetak
+                          )}
+                          {(letter.status === 'approved' || letter.status === 'completed') && (
+                            <button type="button" onClick={() => setReportLetter(letter)}
+                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1 border ${
+                                letter.status === 'completed'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                  : 'bg-[#16A34A] text-white border-[#16A34A] hover:bg-[#0d9240]'
+                              }`}>
+                              <ImagePlus size={12} />
+                              {letter.status === 'completed' ? 'Edit Laporan' : 'Upload Laporan'}
                             </button>
-                          ) : (
-                            <span className="text-[11px] text-gray-400 font-semibold mr-1">Tersimpan</span>
+                          )}
+                          {digital && (
+                            <button onClick={() => setPreviewLetter(letter)}
+                              className="px-2.5 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1">
+                              <Printer size={12} /> Cetak
+                            </button>
                           )}
                           <button onClick={() => handleDeleteLetter(letter.id)} title="Hapus"
                             className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg border border-transparent hover:border-red-100 transition-all cursor-pointer flex-shrink-0">
@@ -518,7 +663,25 @@ export default function AssignmentLetterTab() {
       </div>
 
       {/* ── Preview Modal Surat Digital ── */}
-      {previewLetter && <SuratTugasModal letter={previewLetter} onClose={() => setPreviewLetter(null)} />}
+      {previewLetter && (
+        <SuratTugasModal
+          letter={previewLetter}
+          onClose={() => setPreviewLetter(null)}
+          onDownload={handleDownloadLetter}
+        />
+      )}
+
+      {/* ── Upload Laporan Modal (Semua Surat Tugas) ── */}
+      {reportLetter && (
+        <UploadAssignmentReportModal
+          letter={reportLetter}
+          onClose={() => setReportLetter(null)}
+          onSuccess={() => {
+            loadLetters();
+            loadPersonalCount();
+          }}
+        />
+      )}
 
       {/* ── Review Modal (approve/reject) ── */}
       {selectedLetter && actionType && (
@@ -529,7 +692,7 @@ export default function AssignmentLetterTab() {
               {actionType === 'approve' ? 'Setujui & Balas File Surat Tugas' : 'Tolak Pengajuan Surat Tugas?'}
             </h3>
             <p className="text-[12px] text-gray-500 mb-4">
-              Meninjau surat dari <strong>{selectedLetter.employee?.name}</strong> — <strong>"{selectedLetter.title}"</strong>.
+              Meninjau surat dari <strong>{selectedLetter.employee?.name || selectedLetter.user?.name || 'Pengguna'}</strong> — <strong>"{selectedLetter.title}"</strong>.
             </p>
             {modalError && (
               <div className="flex items-start gap-2.5 bg-red-50 border border-red-100 text-red-700 px-3.5 py-2.5 rounded-xl text-[11px] font-semibold mb-4">
@@ -676,11 +839,11 @@ export default function AssignmentLetterTab() {
                     required />
                 </div>
 
-                {/* Tabel Pegawai */}
+                {/* Tabel Pegawai / User */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <label className="block text-[11px] font-bold text-gray-600 uppercase tracking-wider">
-                      Pegawai yang Ditugaskan <span className="text-red-500">*</span>
+                      User / Pegawai yang Ditugaskan <span className="text-red-500">*</span>
                     </label>
                     <button type="button" onClick={addEmployeeRow}
                       className="inline-flex items-center gap-1 text-[11px] font-bold text-green-700 hover:text-green-800 bg-green-50 hover:bg-green-100 px-2.5 py-1 rounded-lg border border-green-200 transition-all cursor-pointer">
@@ -693,7 +856,7 @@ export default function AssignmentLetterTab() {
                       <thead>
                         <tr className="bg-slate-50 text-[10px] font-extrabold uppercase tracking-wider text-gray-400 border-b border-gray-100">
                           <th className="py-2.5 px-3 w-8">No</th>
-                          <th className="py-2.5 px-3">Nama Pegawai <span className="text-red-500">*</span></th>
+                          <th className="py-2.5 px-3">Nama User / Pegawai <span className="text-red-500">*</span></th>
                           <th className="py-2.5 px-3">Unit Kerja</th>
                           <th className="py-2.5 px-3">Jabatan</th>
                           <th className="py-2.5 px-2 w-8"></th>
@@ -704,12 +867,12 @@ export default function AssignmentLetterTab() {
                           <tr key={idx}>
                             <td className="py-2.5 px-3 text-[12px] font-bold text-gray-500 align-middle">{idx + 1}.</td>
 
-                            {/* Input + datalist — satu kolom saja */}
+                            {/* Input + saran user (Admin, PJ, Pegawai) */}
                             <td className="py-2 px-2 align-middle">
                               <input
                                 type="text"
                                 value={emp.name}
-                                placeholder="Ketik nama pegawai..."
+                                placeholder="Ketik nama admin / pegawai..."
                                 onFocus={() => setActiveEmployeeSearchRow(idx)}
                                 onChange={e => {
                                   handleEmpNameChange(idx, e.target.value);
@@ -718,7 +881,7 @@ export default function AssignmentLetterTab() {
                                 onBlur={() => setActiveEmployeeSearchRow(current => current === idx ? null : current)}
                                 autoComplete="off"
                                 className={`w-full px-2.5 py-2 border rounded-lg text-[12px] focus:outline-none transition-all text-gray-800 min-w-[150px] ${
-                                  emp.employee_id
+                                  (emp.user_id || emp.employee_id)
                                     ? 'border-green-400 bg-green-50'
                                     : 'border-gray-200 bg-white focus:border-[#16A34A]'
                                 }`}
@@ -726,35 +889,35 @@ export default function AssignmentLetterTab() {
                               />
                               {activeEmployeeSearchRow === idx && (
                                 <div className="relative">
-                                  <div className="z-30 mt-1 w-full min-w-[230px] max-h-52 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg">
+                                  <div className="z-30 mt-1 w-full min-w-[250px] max-h-52 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg">
                                     {getEmployeeSuggestions(emp.name).length > 0 ? (
-                                      getEmployeeSuggestions(emp.name).map(employee => (
+                                      getEmployeeSuggestions(emp.name).map(u => (
                                         <button
-                                          key={employee.id}
+                                          key={u.user_id}
                                           type="button"
                                           onMouseDown={e => e.preventDefault()}
-                                          onClick={() => selectEmployee(idx, employee)}
+                                          onClick={() => selectEmployee(idx, u)}
                                           className="block w-full px-3 py-2 text-left hover:bg-green-50 focus:bg-green-50 cursor-pointer"
                                         >
-                                          <span className="block text-[12px] font-bold text-gray-800">{employee.name}</span>
-                                          <span className="block text-[10px] text-gray-500">{employee.department || 'Unit belum diatur'} · {employee.position || 'Jabatan belum diatur'}</span>
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[12px] font-bold text-gray-800">{u.name}</span>
+                                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                              {formatRoleBadge(u.role)}
+                                            </span>
+                                          </div>
+                                          <span className="block text-[10px] text-gray-500">{u.unit_kerja || 'Unit belum diatur'} · {u.jabatan || 'Jabatan belum diatur'}</span>
                                         </button>
                                       ))
                                     ) : (
-                                      <p className="px-3 py-2 text-[11px] text-gray-400">Nama pegawai tidak ditemukan.</p>
+                                      <p className="px-3 py-2 text-[11px] text-gray-400">Nama user tidak ditemukan.</p>
                                     )}
                                   </div>
                                 </div>
                               )}
-                              <datalist id={`emp-list-${idx}`}>
-                                {allEmployees.map(e => (
-                                  <option key={e.id} value={e.name}>
-                                    {e.department || 'Umum'} · {e.position || '-'}
-                                  </option>
-                                ))}
-                              </datalist>
-                              {emp.employee_id && (
-                                <p className="text-[9.5px] text-green-700 font-semibold mt-0.5">✓ Auto-isi dari sistem</p>
+                              {(emp.user_id || emp.employee_id) && (
+                                <p className="text-[9.5px] text-green-700 font-semibold mt-0.5">
+                                  ✓ User terhubung ({formatRoleBadge(emp.role)})
+                                </p>
                               )}
                             </td>
 
@@ -839,6 +1002,37 @@ export default function AssignmentLetterTab() {
                   </div>
                 </div>
 
+                {/* Lampiran File Resmi (Opsional) */}
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">
+                    Lampiran File Surat Tugas <span className="text-gray-400">(Opsional — PDF / Gambar)</span>
+                  </label>
+                  <label className="flex items-center gap-3 w-full border border-dashed border-gray-200 rounded-xl px-4 py-2.5 cursor-pointer bg-slate-50/50 hover:bg-slate-100 hover:border-green-400 transition-all">
+                    <UploadCloud size={17} className="text-green-600 flex-shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-[12px] font-semibold text-gray-700 truncate">
+                        {officialDocFile ? officialDocFile.name : 'Pilih file PDF/JPG/PNG (jika ada salinan bertanda tangan)'}
+                      </p>
+                      <p className="text-[10px] text-gray-400">PDF, JPG, PNG — Maks 5MB. Jika kosong, surat digital sistem tetap dapat diunduh.</p>
+                    </div>
+                    <input
+                      type="file"
+                      accept=".pdf,.jpg,.jpeg,.png"
+                      className="hidden"
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        if (!f) return;
+                        if (f.size > 5 * 1024 * 1024) {
+                          setAdminCreateError('Ukuran lampiran surat terlalu besar (maks 5MB).');
+                          return;
+                        }
+                        setAdminCreateError('');
+                        setOfficialDocFile(f);
+                      }}
+                    />
+                  </label>
+                </div>
+
                 {/* Catatan Admin */}
                 <div>
                   <label className="block text-[11px] font-bold text-gray-600 uppercase tracking-wider mb-1.5">
@@ -868,6 +1062,9 @@ export default function AssignmentLetterTab() {
             </form>
           </div>
         </div>
+      )}
+
+      </>
       )}
 
     </div>

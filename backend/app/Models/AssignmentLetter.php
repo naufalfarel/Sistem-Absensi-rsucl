@@ -13,6 +13,7 @@ class AssignmentLetter extends Model
 {
     protected $fillable = [
         'employee_id',
+        'user_id',
         'source',
         'director_type',
         'letter_number',
@@ -26,6 +27,7 @@ class AssignmentLetter extends Model
         'travel_time',
         'travel_place',
         'assigned_employees',
+        'assigned_user_ids',
         'start_date',
         'end_date',
         'document_url',
@@ -43,6 +45,7 @@ class AssignmentLetter extends Model
         'letter_date'        => 'date:Y-m-d',
         'reviewed_at'        => 'datetime',
         'assigned_employees' => 'array',
+        'assigned_user_ids'  => 'array',
     ];
 
     /**
@@ -54,10 +57,51 @@ class AssignmentLetter extends Model
     }
 
     /**
+     * Relasi ke model User utama yang ditugaskan.
+     */
+    public function user()
+    {
+        return $this->belongsTo(User::class, 'user_id');
+    }
+
+    /**
      * Relasi ke model User (reviewer).
      */
     public function reviewer()
     {
         return $this->belongsTo(User::class, 'reviewed_by');
+    }
+
+    /**
+     * Memeriksa apakah pengguna tertentu ditugaskan pada surat tugas ini
+     * (melalui user_id, employee_id, assigned_user_ids, atau daftar assigned_employees).
+     */
+    public function isAssignedToUser(User $user): bool
+    {
+        $userId = (int) $user->id;
+        $employeeId = $user->employee ? (int) $user->employee->id : null;
+
+        if ($this->user_id && (int) $this->user_id === $userId) {
+            return true;
+        }
+
+        if ($employeeId && $this->employee_id && (int) $this->employee_id === $employeeId) {
+            return true;
+        }
+
+        if (in_array($userId, array_map('intval', $this->assigned_user_ids ?? []), true)) {
+            return true;
+        }
+
+        foreach ($this->assigned_employees ?? [] as $assigned) {
+            if (!empty($assigned['user_id']) && (int) $assigned['user_id'] === $userId) {
+                return true;
+            }
+            if ($employeeId && !empty($assigned['employee_id']) && (int) $assigned['employee_id'] === $employeeId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

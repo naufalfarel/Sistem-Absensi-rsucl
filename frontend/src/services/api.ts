@@ -161,6 +161,62 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Mengunduh file terproteksi Bearer Token dari backend (Blob stream) dengan parsing Content-Disposition.
+ */
+async function downloadProtectedFile(
+  path: string,
+  fallbackFilename: string,
+  defaultErrorMsg: string,
+  acceptHeader = "application/json, */*",
+): Promise<void> {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    Accept: acceptHeader,
+  };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const response = await fetch(`${BASE_URL}${path}`, {
+    method: "GET",
+    headers,
+    credentials: "include",
+  });
+
+  if (!response.ok) {
+    let msg = defaultErrorMsg;
+    try {
+      const errJson = await response.json();
+      if (errJson?.message) msg = errJson.message;
+    } catch {
+      // Ignore non-JSON error body
+    }
+    throw new Error(msg);
+  }
+
+  let filename = fallbackFilename;
+  const disposition = response.headers.get("content-disposition");
+  if (disposition) {
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    if (utf8Match?.[1]) {
+      filename = decodeURIComponent(utf8Match[1].trim());
+    } else if (plainMatch?.[1]) {
+      filename = plainMatch[1].trim();
+    }
+  }
+
+  const blob = await response.blob();
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Auth (Autentikasi)
 // ─────────────────────────────────────────────────────────────────────
@@ -1151,39 +1207,13 @@ export const reportApi = {
     }>(`/reports/lateness?${params.toString()}`);
   },
   // Mengunduh file ekspor binary (Excel .xlsx) dari backend secara aman di local maupun VPS
-  downloadExport: async (path: string, fallbackFilename: string, defaultErrorMsg: string) => {
-    const token = getToken();
-    const headers: Record<string, string> = {
-      Accept: "application/json, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    const response = await fetch(`${BASE_URL}${path}`, {
-      method: "GET",
-      headers,
-    });
-
-    if (!response.ok) {
-      let msg = defaultErrorMsg;
-      try {
-        const errJson = await response.json();
-        if (errJson?.message) msg = errJson.message;
-      } catch {
-        // Ignore non-JSON error body
-      }
-      throw new Error(msg);
-    }
-
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = fallbackFilename;
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+  downloadExport: (path: string, fallbackFilename: string, defaultErrorMsg: string) => {
+    return downloadProtectedFile(
+      path,
+      fallbackFilename,
+      defaultErrorMsg,
+      "application/json, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
   },
 };
 
@@ -1865,14 +1895,28 @@ export const pjBagianApi = {
 // ─────────────────────────────────────────────────────────────────────
 export interface AssignedEmployee {
   employee_id?: number | null;
+  user_id?: number | null;
+  nik_ktp?: string | null;
+  role?: string | null;
   name: string;
+  unit_kerja?: string | null;
+  jabatan?: string | null;
+}
+
+export interface AssignableUser {
+  user_id: number;
+  employee_id: number | null;
+  name: string;
+  role: string;
+  nik_ktp?: string | null;
   unit_kerja?: string | null;
   jabatan?: string | null;
 }
 
 export interface AssignmentLetter {
   id: number;
-  employee_id: number;
+  employee_id: number | null;
+  user_id?: number | null;
   source?: "employee_request" | "admin_assignment";
   director_type?: "rs_director" | "pt_director" | null;
   letter_number?: string | null;
@@ -1886,6 +1930,7 @@ export interface AssignmentLetter {
   travel_time?: string | null;
   travel_place?: string | null;
   assigned_employees?: AssignedEmployee[];
+  assigned_user_ids?: number[];
   start_date: string;
   end_date: string;
   document_url: string | null;
@@ -1896,6 +1941,12 @@ export interface AssignmentLetter {
   reviewed_by: string | null;
   reviewed_at: string | null;
   created_at: string | null;
+  user?: {
+    id: number;
+    name: string;
+    nik_ktp?: string | null;
+    role?: string;
+  } | null;
   employee?: {
     id: number;
     user_id?: number;
@@ -1908,11 +1959,19 @@ export interface AssignmentLetter {
 }
 
 export const assignmentLetterApi = {
+  assignableUsers: () => {
+    return api.get<{
+      success: boolean;
+      data: AssignableUser[];
+    }>("/assignment-letters/assignable-users");
+  },
+
   list: (params?: {
     status?: string;
     start_date?: string;
     end_date?: string;
     department_id?: string;
+    user_id?: number;
     search?: string;
     page?: number;
     per_page?: number;
@@ -1924,6 +1983,7 @@ export const assignmentLetterApi = {
     if (params?.end_date) query.append("end_date", params.end_date);
     if (params?.department_id)
       query.append("department_id", params.department_id);
+    if (params?.user_id) query.append("user_id", params.user_id.toString());
     if (params?.search) query.append("search", params.search);
     if (params?.page) query.append("page", params.page.toString());
     if (params?.per_page) query.append("per_page", params.per_page.toString());
@@ -1950,7 +2010,8 @@ export const assignmentLetterApi = {
   },
 
   createByAdmin: (payload: {
-    employee_id: number;
+    employee_id?: number | null;
+    user_id?: number | null;
     director_type: "rs_director" | "pt_director";
     letter_number_seq: number;
     letter_date: string;
@@ -1965,12 +2026,70 @@ export const assignmentLetterApi = {
     start_date?: string;
     end_date?: string;
     admin_note?: string;
+    document?: File | null;
   }) => {
+    if (payload.document) {
+      const formData = new FormData();
+      if (payload.employee_id != null) {
+        formData.append("employee_id", String(payload.employee_id));
+      }
+      if (payload.user_id != null) {
+        formData.append("user_id", String(payload.user_id));
+      }
+      formData.append("director_type", payload.director_type);
+      formData.append("letter_number_seq", String(payload.letter_number_seq));
+      formData.append("letter_date", payload.letter_date);
+      formData.append("title", payload.title);
+      if (payload.issuing_institution) {
+        formData.append("issuing_institution", payload.issuing_institution);
+      }
+      if (payload.purpose) {
+        formData.append("purpose", payload.purpose);
+      }
+      formData.append("travel_purpose", payload.travel_purpose);
+      formData.append("travel_date", payload.travel_date);
+      formData.append("travel_time", payload.travel_time);
+      formData.append("travel_place", payload.travel_place);
+      if (payload.start_date) formData.append("start_date", payload.start_date);
+      if (payload.end_date) formData.append("end_date", payload.end_date);
+      if (payload.admin_note) formData.append("admin_note", payload.admin_note);
+      formData.append("document", payload.document);
+
+      payload.assigned_employees.forEach((emp, idx) => {
+        formData.append(`assigned_employees[${idx}][name]`, emp.name);
+        if (emp.unit_kerja) {
+          formData.append(`assigned_employees[${idx}][unit_kerja]`, emp.unit_kerja);
+        }
+        if (emp.jabatan) {
+          formData.append(`assigned_employees[${idx}][jabatan]`, emp.jabatan);
+        }
+        if (emp.employee_id != null) {
+          formData.append(
+            `assigned_employees[${idx}][employee_id]`,
+            String(emp.employee_id),
+          );
+        }
+        if (emp.user_id != null) {
+          formData.append(
+            `assigned_employees[${idx}][user_id]`,
+            String(emp.user_id),
+          );
+        }
+      });
+
+      return api.post<{
+        success: boolean;
+        message: string;
+        data: AssignmentLetter;
+      }>("/assignment-letters/admin-create", formData);
+    }
+
+    const { document: _doc, ...jsonPayload } = payload;
     return api.post<{
       success: boolean;
       message: string;
       data: AssignmentLetter;
-    }>("/assignment-letters/admin-create", payload);
+    }>("/assignment-letters/admin-create", jsonPayload);
   },
 
   show: (id: number) => {
@@ -1978,6 +2097,14 @@ export const assignmentLetterApi = {
       success: boolean;
       data: AssignmentLetter;
     }>(`/assignment-letters/${id}`);
+  },
+
+  downloadFile: (id: number, fallbackFilename = `Surat_Tugas_${id}.html`) => {
+    return downloadProtectedFile(
+      `/assignment-letters/${id}/download`,
+      fallbackFilename,
+      "Gagal mengunduh file surat tugas.",
+    );
   },
 
   approve: (id: number, adminNote?: string, documentFile?: File | null) => {

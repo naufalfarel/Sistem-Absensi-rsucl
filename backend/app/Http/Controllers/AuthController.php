@@ -115,6 +115,10 @@ class AuthController extends Controller
         // Cek jika akun sanitarian / pegawai biasa / PJ Bagian tapi profil pegawainya sudah dihapus / nonaktif
         if (!$user->isAdmin()) {
             $emp = $user->employee;
+            if ($emp) {
+                \App\Models\ResignationRequest::deactivateDueResignations($emp->id);
+                $emp->refresh();
+            }
             if (!$emp || $emp->status === 'inactive') {
                 $user->tokens()->delete();
                 return response()->json([
@@ -228,6 +232,15 @@ class AuthController extends Controller
         if (!$user->isAdmin()) {
             $emp = $user->employee()->with(['department', 'position'])->first();
             if ($emp) {
+                \App\Models\ResignationRequest::deactivateDueResignations($emp->id);
+                $emp->refresh();
+                if ($emp->status === 'inactive') {
+                    $user->tokens()->delete();
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Akun Anda telah dinonaktifkan atau dihapus oleh Administrator.',
+                    ], 403);
+                }
                 $data['employee_id'] = $emp->id;
                 $data['department']  = $emp->department?->name;
                 $data['count_sunday_in_leave'] = $emp->shouldCountSundayInLeave();

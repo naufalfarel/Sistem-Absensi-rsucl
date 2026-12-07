@@ -17,3 +17,9 @@ Schedule::command('attendance:mark-absent')
     ->everyTenMinutes()
     ->timezone('Asia/Jakarta')
     ->withoutOverlapping();
+
+// Nonaktifkan otomatis akun pegawai resign yang sudah disetujui dan memasuki tanggal efektif (setelah masa 30 hari).
+Schedule::command('resignations:deactivate-due')
+    ->everyTenMinutes()
+    ->timezone('Asia/Jakarta')
+    ->withoutOverlapping();

@@ -21,6 +21,9 @@ class ResignationRequestController extends Controller
     {
         $user = $request->user();
 
+        // Sinkronkan status akun pegawai yang pengunduran dirinya sudah disetujui dan memasuki tanggal efektif
+        ResignationRequest::deactivateDueResignations();
+
         // Mode Personal: jika pengguna bukan admin & bukan pj_bagian, ATAU meminta data personal (?personal=1)
         if ((!$user->isAdmin() && !$user->isPjBagian()) || $request->boolean('personal')) {
             $employee = $user->employee;
@@ -157,15 +160,23 @@ class ResignationRequestController extends Controller
             $path = $file->storeAs('resignation-documents', $fileName, 'public');
             $attachmentUrl = '/storage/' . $path;
         }
-        // Cari PJ Bagian yang bertanggung jawab atas departemen karyawan ini
-        $pjBagian = null;
+        // Cari semua PJ Bagian yang bertanggung jawab atas departemen karyawan ini
+        // Konsisten dengan User::getPjDepartmentIds(): utamakan pivot pjDepartments, fallback pj_bagian_department_id jika pivot kosong.
+        $pjBagians = collect();
         if ($employee->department_id) {
-            $pjBagian = User::where('role', 'pj_bagian')
-                ->whereHas('pjDepartments', function ($q) use ($employee) {
-                    $q->where('departments.id', $employee->department_id);
+            $pjBagians = User::where('role', 'pj_bagian')
+                ->where(function ($q) use ($employee) {
+                    $q->whereHas('pjDepartments', function ($dq) use ($employee) {
+                        $dq->where('departments.id', $employee->department_id);
+                    })->orWhere(function ($lq) use ($employee) {
+                        $lq->whereDoesntHave('pjDepartments')
+                           ->where('pj_bagian_department_id', $employee->department_id);
+                    });
                 })
-                ->first();
+                ->get();
         }
+
+        $targetPjs = $pjBagians->filter(fn ($pj) => (int) $pj->id !== (int) $request->user()->id)->values();
 
         // Tentukan pj_status secara otomatis
         $pjStatus = 'pending';
@@ -173,7 +184,7 @@ class ResignationRequestController extends Controller
         $pjReviewedAt = null;
         $pjNote = null;
 
-        if (!$pjBagian || $pjBagian->id === $request->user()->id) {
+        if ($targetPjs->isEmpty()) {
             $pjStatus = 'approved';
             $pjReviewedBy = $request->user()->id;
             $pjReviewedAt = now();
@@ -199,7 +210,7 @@ class ResignationRequestController extends Controller
         // Notifikasi untuk Pemohon
         $applicantBody = $pjStatus === 'approved' 
             ? "Pengajuan surat pengunduran diri Anda (Efektif: {$effectiveDate->format('d/m/Y')}) telah diajukan dan diteruskan ke Admin."
-            : "Pengajuan surat pengunduran diri Anda (Efektif: {$effectiveDate->format('d/m/Y')}) telah berhasil dikirim dan menunggu persetujuan PJ Bagian.";
+            : "Pengajuan surat pengunduran diri Anda (Efektif: {$effectiveDate->format('d/m/Y')}) telah berhasil dikirim dan menunggu konfirmasi PJ Bagian atau peninjauan Admin.";
         
         Notification::create([
             'user_id' => $request->user()->id,
@@ -222,14 +233,16 @@ class ResignationRequestController extends Controller
                 ]);
             }
         } else {
-            // Notifikasi untuk PJ Bagian
-            Notification::create([
-                'user_id' => $pjBagian->id,
-                'title'   => 'Pengajuan Resign Baru Staf',
-                'body'    => "Staf Anda " . ($request->user()->name) . " mengajukan pengunduran diri efektif per " . $effectiveDate->format('d/m/Y') . " dan membutuhkan persetujuan Anda.",
-                'type'    => 'resignation',
-                'data'    => ['resignation_id' => $resignation->id],
-            ]);
+            // Notifikasi untuk setiap PJ Bagian pengawas unit kerja terkait
+            foreach ($targetPjs as $pjBagian) {
+                Notification::create([
+                    'user_id' => $pjBagian->id,
+                    'title'   => 'Pengajuan Resign Baru Staf',
+                    'body'    => "Staf Anda " . ($request->user()->name) . " mengajukan pengunduran diri efektif per " . $effectiveDate->format('d/m/Y') . " dan membutuhkan konfirmasi Anda.",
+                    'type'    => 'resignation',
+                    'data'    => ['resignation_id' => $resignation->id],
+                ]);
+            }
         }
 
         return response()->json([
@@ -300,7 +313,9 @@ class ResignationRequestController extends Controller
             $pjStatus = $status;
             $pjReviewedBy = $request->user()->id;
             $pjReviewedAt = now();
-            $pjNote = $adminNote ?? 'Disetujui langsung oleh Admin';
+            $pjNote = filled($adminNote)
+                ? $adminNote
+                : ($status === 'approved' ? 'Disetujui langsung oleh Admin' : 'Ditolak langsung oleh Admin');
         }
 
         $resignation->update([
@@ -313,6 +328,11 @@ class ResignationRequestController extends Controller
             'pj_reviewed_at' => $pjReviewedAt,
             'pj_note'        => $pjNote,
         ]);
+
+        // Jika sudah disetujui dan tanggal efektif berhenti (masa 30 hari) sudah tiba/lewat, nonaktifkan akun otomatis
+        if ($status === 'approved' && $resignation->isDeactivationDue()) {
+            $resignation->deactivateEmployeeAccount();
+        }
 
         // Kirim Notifikasi ke Pemohon
         if ($resignation->employee && $resignation->employee->user) {
@@ -497,6 +517,11 @@ class ResignationRequestController extends Controller
             'director_type'  => $validated['director_type'],
         ]);
 
+        // Jika tanggal efektif sudah tiba/lewat saat dicatat langsung oleh Admin, nonaktifkan akun otomatis
+        if ($resignation->isDeactivationDue()) {
+            $resignation->deactivateEmployeeAccount();
+        }
+
         // Notifikasi ke karyawan yang bersangkutan
         if ($employee->user) {
             $directorLabel = $validated['director_type'] === 'rs_director'
@@ -567,6 +592,16 @@ class ResignationRequestController extends Controller
             ], 422);
         }
 
+        if (!$resignation->isDeactivationDue()) {
+            $effectiveFormatted = $resignation->effective_date
+                ? Carbon::parse($resignation->effective_date)->timezone('Asia/Jakarta')->translatedFormat('d F Y')
+                : '-';
+            return response()->json([
+                'success' => false,
+                'message' => "Akun belum dapat dinonaktifkan sebelum tanggal efektif berhenti ({$effectiveFormatted}). Akun tetap aktif selama masa notice dan akan nonaktif otomatis saat tanggal efektif tiba.",
+            ], 422);
+        }
+
         $employee = $resignation->employee;
         $targetUser = $employee?->user;
 
@@ -584,23 +619,7 @@ class ResignationRequestController extends Controller
             ], 422);
         }
 
-        if ($employee->status !== 'inactive') {
-            DB::transaction(function () use ($employee, $targetUser) {
-                $employee->update(['status' => 'inactive']);
-
-                // Akun PJ yang resign tidak boleh tetap menjadi tujuan persetujuan unit.
-                if ($targetUser->isPjBagian()) {
-                    $targetUser->pjDepartments()->detach();
-                    $targetUser->update([
-                        'role' => 'employee',
-                        'pj_bagian_department_id' => null,
-                    ]);
-                }
-
-                // Putuskan semua sesi web/mobile yang masih aktif.
-                $targetUser->tokens()->delete();
-            });
-        }
+        $resignation->deactivateEmployeeAccount();
 
         return response()->json([
             'success' => true,

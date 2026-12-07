@@ -89,13 +89,15 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/overtime-requests/{id}/cancel', [\App\Http\Controllers\Api\OvertimeRequestController::class, 'cancel']);
     
     // ── Fitur Pengajuan Surat Tugas
+    Route::get('/assignment-letters/assignable-users', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'assignableUsers'])->middleware('admin');
     Route::get('/assignment-letters', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'index']);
     Route::post('/assignment-letters', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'store']);
-    Route::get('/assignment-letters/{id}', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'show']);
-    // Upload laporan kegiatan oleh pegawai (Step 3 alur 1 & 2)
-    Route::post('/assignment-letters/{id}/upload-report', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'uploadReport']);
+    Route::get('/assignment-letters/{id}', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'show'])->whereNumber('id');
+    Route::get('/assignment-letters/{id}/download', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'download'])->whereNumber('id');
+    // Upload laporan kegiatan oleh user yang ditugaskan (Step 3 alur 1 & 2)
+    Route::post('/assignment-letters/{id}/upload-report', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'uploadReport'])->whereNumber('id');
     // Batalkan pengajuan surat tugas oleh pegawai (hanya jika masih pending)
-    Route::delete('/assignment-letters/{id}/cancel', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'cancel']);
+    Route::delete('/assignment-letters/{id}/cancel', [\App\Http\Controllers\Api\AssignmentLetterController::class, 'cancel'])->whereNumber('id');
     // ── Fitur Pengajuan Surat Pengunduran Diri (Resignation)
     Route::get('/resignation-requests', [\App\Http\Controllers\Api\ResignationRequestController::class, 'index']);
     Route::post('/resignation-requests', [\App\Http\Controllers\Api\ResignationRequestController::class, 'store']);

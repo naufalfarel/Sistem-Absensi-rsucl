@@ -79,16 +79,36 @@ export const ResignationTab: React.FC = () => {
   const empDropdownRef = useRef<HTMLDivElement>(null);
   // ────────────────────────────────────────────────────────────────────────────
 
+  const parseLocalDate = (dateStr?: string | null): Date | null => {
+    if (!dateStr) return null;
+    const clean = dateStr.includes('T') ? dateStr.split('T')[0] : dateStr;
+    const parts = clean.split('-');
+    if (parts.length === 3) {
+      return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    }
+    const parsed = new Date(dateStr);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  };
+
   const fetchAllRequests = async () => {
     setLoading(true);
     try {
-      const res = await resignationApi.list({
-        status: filterStatus,
-        search: searchQuery
-      });
-      if (res.success) {
-        setRequests(res.data);
-      }
+      const items: ResignationRequest[] = [];
+      let page = 1;
+      let lastPage = 1;
+      do {
+        const res = await resignationApi.list({
+          status: filterStatus,
+          search: searchQuery,
+          page,
+          per_page: 9999,
+        });
+        if (!res.success) break;
+        items.push(...res.data);
+        lastPage = Math.max(1, res.meta?.last_page ?? 1);
+        page += 1;
+      } while (page <= lastPage);
+      setRequests(items);
     } catch (err: any) {
       console.error("Gagal memuat daftar pengajuan pengunduran diri:", err);
     } finally {
@@ -152,7 +172,7 @@ export const ResignationTab: React.FC = () => {
         fetchAllRequests();
       }
     } catch (err: any) {
-      alert(err?.response?.data?.message || "Gagal memproses peninjauan.");
+      alert(err?.data?.message || err?.response?.data?.message || err?.message || "Gagal memproses peninjauan.");
     } finally {
       setReviewing(false);
     }
@@ -353,13 +373,16 @@ export const ResignationTab: React.FC = () => {
               const empName = item.employee?.user?.name || 'Karyawan';
               const empNik = item.employee?.nik_ktp || '-';
               const unitKerja = item.unit_kerja || item.employee?.department?.name || 'RSUCL';
-              const efDateFormatted = new Date(item.effective_date).toLocaleDateString('id-ID', {
+              const effDate = parseLocalDate(item.effective_date) ?? new Date(item.effective_date);
+              effDate.setHours(0, 0, 0, 0);
+              const reqDate = parseLocalDate(item.request_date) ?? new Date(item.request_date);
+              const efDateFormatted = effDate.toLocaleDateString('id-ID', {
                 weekday: 'short',
                 day: 'numeric',
                 month: 'short',
                 year: 'numeric'
               });
-              const reqDateFormatted = new Date(item.request_date).toLocaleDateString('id-ID', {
+              const reqDateFormatted = reqDate.toLocaleDateString('id-ID', {
                 day: 'numeric',
                 month: 'short',
                 year: 'numeric'
@@ -367,9 +390,8 @@ export const ResignationTab: React.FC = () => {
 
               const today = new Date();
               today.setHours(0, 0, 0, 0);
-              const effDate = new Date(item.effective_date);
-              effDate.setHours(0, 0, 0, 0);
               const remainingDays = Math.max(0, Math.ceil((effDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24)));
+              const canDeactivateAccount = today.getTime() >= effDate.getTime();
 
               const isAdminRecorded = !!item.recorded_by;
 
@@ -443,9 +465,8 @@ export const ResignationTab: React.FC = () => {
                         <div className="flex items-center gap-2">
                           <button
                             onClick={() => handleOpenReview(item, 'approved')}
-                            disabled={item.pj_status !== 'approved'}
-                            title={item.pj_status !== 'approved' ? "Menunggu persetujuan PJ Bagian terlebih dahulu" : "Setujui pengunduran diri"}
-                            className={`px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[12px] rounded-xl transition-all shadow-xs active:scale-95 cursor-pointer flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed`}
+                            title="Setujui pengunduran diri"
+                            className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[12px] rounded-xl transition-all shadow-xs active:scale-95 cursor-pointer flex items-center gap-1"
                           >
                             <CheckCircle2 size={14} /> Setujui
                           </button>
@@ -469,18 +490,30 @@ export const ResignationTab: React.FC = () => {
                         </button>
                       )}
 
-                      {/* NONAKTIFKAN AKUN SETELAH RESIGN DISETUJUI */}
+                      {/* NONAKTIFKAN AKUN SETELAH RESIGN DISETUJUI & MEMASUKI TANGGAL EFEKTIF */}
                       {isAdminOrSuperAdmin && item.status === 'approved' && item.employee?.status !== 'inactive' && (
                         <button
                           onClick={() => handleDeactivateAccount(item)}
-                          disabled={deactivatingId === item.id}
-                          title="Nonaktifkan akun pegawai yang telah resign"
-                          className="px-3 py-1.5 bg-slate-700 text-white hover:bg-slate-800 border border-slate-700 font-bold text-[12px] rounded-xl transition-all shadow-xs flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                          disabled={!canDeactivateAccount || deactivatingId === item.id}
+                          title={
+                            canDeactivateAccount
+                              ? 'Nonaktifkan akun pegawai yang telah resign'
+                              : `Akun tetap aktif sampai tanggal efektif berhenti (${efDateFormatted}) dan akan dinonaktifkan otomatis saat tanggal efektif tiba.`
+                          }
+                          className={`px-3 py-1.5 border font-bold text-[12px] rounded-xl transition-all shadow-xs flex items-center gap-1 ${
+                            canDeactivateAccount
+                              ? 'bg-slate-700 text-white hover:bg-slate-800 border-slate-700 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed'
+                              : 'bg-slate-100 text-slate-500 border-slate-200 cursor-not-allowed'
+                          }`}
                         >
                           {deactivatingId === item.id
                             ? <Loader2 size={14} className="animate-spin" />
                             : <UserX size={14} />}
-                          {deactivatingId === item.id ? 'Menonaktifkan...' : 'Nonaktifkan Akun'}
+                          {deactivatingId === item.id
+                            ? 'Menonaktifkan...'
+                            : canDeactivateAccount
+                              ? 'Nonaktifkan Akun'
+                              : `Aktif s/d ${efDateFormatted}`}
                         </button>
                       )}
 
@@ -585,7 +618,12 @@ export const ResignationTab: React.FC = () => {
             <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 text-[12px] space-y-1">
               <p><span className="text-slate-400 font-medium">Pemohon:</span> <strong>{selectedReq.employee?.user?.name}</strong></p>
               <p><span className="text-slate-400 font-medium">Unit Kerja:</span> <strong>{selectedReq.unit_kerja}</strong></p>
-              <p><span className="text-slate-400 font-medium">Tanggal Efektif:</span> <strong className="text-rose-600">{new Date(selectedReq.effective_date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</strong></p>
+              <p><span className="text-slate-400 font-medium">Tanggal Efektif:</span> <strong className="text-rose-600">{(parseLocalDate(selectedReq.effective_date) ?? new Date(selectedReq.effective_date)).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</strong></p>
+              {selectedReq.pj_status === 'pending' && (
+                <p className="text-[11px] font-semibold text-amber-700 pt-1">
+                  Info: PJ Bagian belum melakukan konfirmasi, namun Admin tetap dapat memproses pengajuan ini secara langsung.
+                </p>
+              )}
             </div>
 
             <form onSubmit={handleReviewSubmit} className="space-y-4">

@@ -119,19 +119,19 @@ export const ResignationRequestPage: React.FC<ResignationRequestPageProps> = ({ 
     };
 
     const getStep3 = () => {
-      if (req.pj_status === 'rejected') {
-        return { status: 'blocked', label: 'Admin / HRD', sub: 'Pengajuan ditolak PJ' };
-      }
-      if (req.pj_status === 'pending') {
-        return { status: 'pending', label: 'Admin / HRD', sub: 'Menunggu PJ setuju' };
-      }
-      if (req.status === 'pending') {
-        return { status: 'active', label: 'Menunggu Admin / HRD', sub: 'Tinjauan final' };
-      }
       if (req.status === 'approved') {
         return { status: 'done', label: 'Disetujui Admin (Final)', sub: req.reviewed_at ? formatDateShort(req.reviewed_at) : 'Selesai' };
       }
-      return { status: 'rejected', label: 'Ditolak Admin / HRD', sub: req.reviewed_at ? formatDateShort(req.reviewed_at) : 'Ditolak' };
+      if (req.status === 'rejected') {
+        if (req.pj_status === 'rejected') {
+          return { status: 'blocked', label: 'Admin / HRD', sub: 'Pengajuan ditolak PJ' };
+        }
+        return { status: 'rejected', label: 'Ditolak Admin / HRD', sub: req.reviewed_at ? formatDateShort(req.reviewed_at) : 'Ditolak' };
+      }
+      if (req.pj_status === 'pending') {
+        return { status: 'pending', label: 'Admin / HRD', sub: 'Menunggu PJ / tinjauan Admin' };
+      }
+      return { status: 'active', label: 'Menunggu Admin / HRD', sub: 'Tinjauan final' };
     };
 
     const steps = [getStep1(), getStep2(), getStep3()];

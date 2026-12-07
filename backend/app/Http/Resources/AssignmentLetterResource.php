@@ -17,6 +17,7 @@ class AssignmentLetterResource extends JsonResource
         return [
             'id'                    => $this->id,
             'employee_id'           => $this->employee_id,
+            'user_id'               => $this->user_id ?? $this->employee?->user_id,
             'source'                => $this->source ?? 'employee_request',
             'director_type'         => $this->director_type,
             'letter_number'         => $this->letter_number,
@@ -30,6 +31,7 @@ class AssignmentLetterResource extends JsonResource
             'travel_time'           => $this->travel_time,
             'travel_place'          => $this->travel_place,
             'assigned_employees'    => $this->assigned_employees ?? [],
+            'assigned_user_ids'     => array_values(array_unique(array_filter(array_map('intval', $this->assigned_user_ids ?? [])))),
             'start_date'            => $this->start_date ? $this->start_date->toDateString() : null,
             'end_date'              => $this->end_date ? $this->end_date->toDateString() : null,
             'document_url'          => $this->document_url ? url($this->document_url) : null,
@@ -40,8 +42,15 @@ class AssignmentLetterResource extends JsonResource
             'reviewed_by'           => $this->reviewer?->name,
             'reviewed_at'           => $this->reviewed_at ? $this->reviewed_at->toDateTimeString() : null,
             'created_at'            => $this->created_at ? $this->created_at->toDateTimeString() : null,
+            'user'                => ($this->relationLoaded('user') && $this->user) || $this->user ? [
+                'id'      => $this->user->id,
+                'name'    => $this->user->name,
+                'nik_ktp' => $this->user->nik_ktp,
+                'role'    => $this->user->role,
+            ] : null,
             'employee'            => ($this->relationLoaded('employee') && $this->employee) || $this->employee ? [
                 'id'         => $this->employee->id,
+                'user_id'    => $this->employee->user_id,
                 'name'       => $this->employee->user?->name,
                 'nik_ktp'    => $this->employee->nik_ktp,
                 'department' => $this->employee->department?->name,
