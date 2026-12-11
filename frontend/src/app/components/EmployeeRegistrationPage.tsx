@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { UserPlus, ArrowLeft, CheckCircle2, Copy, Check, FileText, Building2, User, Mail, Phone, ShieldCheck, AlertCircle, Search, Instagram, Facebook, Car, Plus, Camera } from 'lucide-react';
 import { employeeRegistrationApi } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { compressImageToDataUrl, formatBytesLabel } from '../../utils/imageCompression';
 import logoImg from '../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
 
 interface RegistrationPageProps {
@@ -42,35 +43,38 @@ export function EmployeeRegistrationPage({ onBack, onGoToCheckStatus, initialDat
     faskes_location: initialData?.faskes_location || '',
   });
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const [photoProcessing, setPhotoProcessing] = useState(false);
+  const [photoInfo, setPhotoInfo] = useState<string | null>(null);
+
+  const handlePhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.match(/^image\/(jpeg|jpg|png)$/)) {
-      setPhotoError('Format tidak didukung. Gunakan file JPG, JPEG, atau PNG.');
-      e.target.value = '';
-      return;
-    }
-
-    if (file.size > 2 * 1024 * 1024) {
-      const sizeMB = (file.size / 1024 / 1024).toFixed(1);
-      setPhotoError(`Foto terlalu besar (${sizeMB}MB). Silakan pilih foto lain di bawah 2MB.`);
-      e.target.value = '';
-      return;
-    }
-
     setPhotoError(null);
     setErrorMsg(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      setForm(prev => ({ ...prev, profile_picture: reader.result as string }));
-    };
-    reader.readAsDataURL(file);
+    setPhotoInfo(null);
+    setPhotoProcessing(true);
+
+    try {
+      const result = await compressImageToDataUrl(file);
+      setForm(prev => ({ ...prev, profile_picture: result.dataUrl }));
+      setPhotoInfo(
+        result.wasCompressed
+          ? `Dikompres otomatis (${formatBytesLabel(result.originalBytes)} → ${formatBytesLabel(result.compressedBytes)})`
+          : `Ukuran foto ${formatBytesLabel(result.compressedBytes)}`,
+      );
+    } catch (err: any) {
+      setPhotoError(err?.message ?? 'Gagal memproses foto profil. Silakan pilih foto lain di bawah 2MB.');
+    } finally {
+      e.target.value = '';
+      setPhotoProcessing(false);
+    }
   };
 
   const handleRemovePhoto = () => {
     setForm(prev => ({ ...prev, profile_picture: '' }));
     setPhotoError(null);
+    setPhotoInfo(null);
   };
 
   const [submitting, setSubmitting] = useState(false);
@@ -281,7 +285,7 @@ export function EmployeeRegistrationPage({ onBack, onGoToCheckStatus, initialDat
                       <Plus size={16} />
                       <input
                         type="file"
-                        accept="image/jpeg,image/jpg,image/png"
+                        accept="image/jpeg,image/jpg,image/png,image/webp"
                         onChange={handlePhotoChange}
                         className="hidden"
                       />
@@ -289,9 +293,14 @@ export function EmployeeRegistrationPage({ onBack, onGoToCheckStatus, initialDat
                   </div>
 
                   {/* Status pesan di bawah foto */}
-                  {form.profile_picture ? (
+                  {photoProcessing ? (
+                    <p className="mt-3 text-[11px] text-emerald-700 font-bold">Mengompres foto secara otomatis...</p>
+                  ) : form.profile_picture ? (
                     <div className="mt-3 flex flex-col items-center gap-1">
                       <p className="text-[11px] text-emerald-600 font-bold">✓ Foto berhasil diunggah</p>
+                      {photoInfo && (
+                        <p className="text-[10px] text-gray-500">{photoInfo}</p>
+                      )}
                       <button
                         type="button"
                         onClick={handleRemovePhoto}
@@ -303,16 +312,16 @@ export function EmployeeRegistrationPage({ onBack, onGoToCheckStatus, initialDat
                   ) : photoError ? (
                     <div className="mt-3 text-center">
                       <p className="text-[12px] text-red-600 font-bold">{photoError}</p>
-                      <p className="text-[11px] text-red-500 mt-0.5">Silakan unggah ulang foto lain di bawah 2MB.</p>
+                      <p className="text-[11px] text-red-500 mt-0.5">Silakan unggah ulang foto lain (maks. 2MB).</p>
                       <label className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500 hover:bg-red-600 text-white rounded-lg text-[11px] font-bold cursor-pointer transition-colors">
                         <Plus size={12} /> Pilih Foto Lain
-                        <input type="file" accept="image/jpeg,image/jpg,image/png" onChange={handlePhotoChange} className="hidden" />
+                        <input type="file" accept="image/jpeg,image/jpg,image/png,image/webp" onChange={handlePhotoChange} className="hidden" />
                       </label>
                     </div>
                   ) : (
                     <div className="mt-3 text-center">
                       <p className="text-[11.5px] text-gray-500 font-medium">Klik tombol <span className="font-bold text-[#16A34A]">+</span> untuk mengunggah foto</p>
-                      <p className="text-[10px] text-gray-400 mt-0.5">Format: JPG, JPEG, PNG · Maks: 2MB</p>
+                      <p className="text-[10px] text-gray-400 mt-0.5">Format: JPG, JPEG, PNG, WEBP · Otomatis dikompres (Maks. 2MB)</p>
                     </div>
                   )}
                 </div>

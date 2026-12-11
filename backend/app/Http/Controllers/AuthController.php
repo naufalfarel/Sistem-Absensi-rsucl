@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\User;
 use App\Models\Employee;
+use App\Support\ProfilePictureStorage;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 
@@ -296,13 +297,17 @@ class AuthController extends Controller
         $user = $request->user();
 
         // Validasi payload perubahan profil
+        $profileRule = $request->hasFile('profile_picture')
+            ? 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048'
+            : 'nullable|string';
+
         $request->validate([
             'name'            => 'sometimes|string|max:255',
             'email'           => 'sometimes|email|unique:users,email,' . $user->id,
             'username'        => 'sometimes|string|max:255|unique:users,username,' . $user->id,
             'password'        => 'sometimes|string|regex:/^[0-9]{6,}$/',
             'old_password'    => 'sometimes|string',
-            'profile_picture' => 'nullable|string', // String base64
+            'profile_picture' => $profileRule,
             'phone'           => 'sometimes|nullable|string|max:20',
             'gender'          => 'sometimes|nullable|string|max:20',
             'instagram'       => 'sometimes|nullable|string|max:100',
@@ -310,6 +315,10 @@ class AuthController extends Controller
             'tiktok'          => 'sometimes|nullable|string|max:100',
             'faskes_tk'       => 'sometimes|nullable|string|max:50',
             'faskes_location' => 'sometimes|nullable|string|max:255',
+        ], [
+            'profile_picture.image' => 'File foto profil harus berupa gambar yang valid.',
+            'profile_picture.mimes' => 'Format foto tidak didukung. Gunakan JPG, JPEG, PNG, atau WEBP.',
+            'profile_picture.max'   => 'Ukuran foto profil maksimal 2MB. Silakan kompres atau pilih foto lain.',
         ]);
 
         // Perbarui atribut umum User jika dilampirkan
@@ -341,22 +350,36 @@ class AuthController extends Controller
                 ->update(['temp_password_encrypted' => null]);
         }
 
-        // Proses penyimpanan file foto profil jika terdapat upload Base64 baru
-        if ($request->has('profile_picture')) {
+        // Proses penyimpanan file foto profil jika terdapat upload Multipart File atau Base64 baru (maks 2MB)
+        if ($request->hasFile('profile_picture')) {
+            $oldProfilePath = $user->profile_picture;
+            $file = $request->file('profile_picture');
+            $ext = strtolower($file->getClientOriginalExtension() ?: 'jpg');
+            $fileName = 'profile_' . $user->id . '_' . uniqid() . '_' . time() . '.' . $ext;
+            $path = $file->storeAs('profiles', $fileName, 'public');
+            $user->profile_picture = '/storage/' . $path;
+            ProfilePictureStorage::deleteOwnedUserProfileFile($oldProfilePath, $user->id);
+        } elseif ($request->has('profile_picture')) {
             $imgData = $request->input('profile_picture');
             if ($imgData === null) {
+                ProfilePictureStorage::deleteOwnedUserProfileFile($user->profile_picture, $user->id);
                 $user->profile_picture = null;
-            } elseif (preg_match('/^data:image\/(\w+);base64,/', $imgData, $type)) {
-                $imgData = substr($imgData, strpos($imgData, ',') + 1);
-                $type = strtolower($type[1]); // png, jpg, jpeg
-                if (in_array($type, ['jpg', 'jpeg', 'png'])) {
-                    $imgData = base64_decode($imgData);
-                    if ($imgData !== false) {
-                        $fileName = 'profile_' . $user->id . '_' . time() . '.' . $type;
-                        \Illuminate\Support\Facades\Storage::disk('public')->put('profiles/' . $fileName, $imgData);
-                        $user->profile_picture = '/storage/profiles/' . $fileName;
-                    }
+            } elseif (!str_starts_with($imgData, 'http') && !str_starts_with($imgData, '/storage/')) {
+                $stored = ProfilePictureStorage::decodeAndStoreBase64(
+                    $imgData,
+                    'profile_' . $user->id,
+                    ['jpg', 'jpeg', 'png', 'webp']
+                );
+                if (!$stored['success']) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $stored['message'],
+                    ], 422);
                 }
+
+                $oldProfilePath = $user->profile_picture;
+                $user->profile_picture = $stored['path'];
+                ProfilePictureStorage::deleteOwnedUserProfileFile($oldProfilePath, $user->id);
             }
         }
 

@@ -39,6 +39,10 @@ import {
   disciplinarySanctionApi,
   DisciplinarySanction,
 } from "../../services/api";
+import {
+  compressImageToDataUrl,
+  formatBytesLabel,
+} from "../../utils/imageCompression";
 import rsPhoto from "../../imports/2328bb14-b47f-4ac6-a2be-6db33f64fce3_980x381.png";
 
 interface ProfilePageProps {
@@ -214,8 +218,13 @@ export function ProfilePage({
     initialSection || "profile",
   );
 
-  // Indikator memuat data
+  // Indikator memuat data & upload foto profil
   const [loading, setLoading] = useState(false);
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarFeedback, setAvatarFeedback] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
 
   // Mensinkronisasikan seksi tab jika dilempar parameter dari dashboard parent
   useEffect(() => {
@@ -308,32 +317,44 @@ export function ProfilePage({
     }
   };
 
-  // Avatar upload handler
+  // Avatar upload handler (auto-kompres + batas akhir 2 MB)
   const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.type.startsWith("image/")) {
-      alert("File harus berupa gambar.");
-      return;
-    }
+    setAvatarFeedback(null);
+    setEditProfileError("");
+    setEditProfileSuccess("");
+    setAvatarUploading(true);
+    setLoading(true);
 
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const base64 = reader.result as string;
-      try {
-        setLoading(true);
-        const res = await profileApi.update({ profile_picture: base64 });
-        if (res.success) {
-          await refreshUser();
+    try {
+      const result = await compressImageToDataUrl(file);
+      const res = await profileApi.update({ profile_picture: result.dataUrl });
+      if (res.success) {
+        await refreshUser();
+        const detail = result.wasCompressed
+          ? `Foto profil berhasil diperbarui (dikompres otomatis ${formatBytesLabel(result.originalBytes)} → ${formatBytesLabel(result.compressedBytes)}).`
+          : `Foto profil berhasil diperbarui (${formatBytesLabel(result.compressedBytes)}).`;
+        setAvatarFeedback({ type: "success", message: detail });
+        if (showEditProfileModal) {
+          setEditProfileSuccess(detail);
         }
-      } catch (err: any) {
-        alert(err?.message ?? "Gagal memperbarui foto profil.");
-      } finally {
-        setLoading(false);
+        setTimeout(() => {
+          setAvatarFeedback(prev => (prev?.type === "success" ? null : prev));
+        }, 5000);
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      const msg = err?.message ?? "Gagal memperbarui foto profil.";
+      setAvatarFeedback({ type: "error", message: msg });
+      if (showEditProfileModal) {
+        setEditProfileError(msg);
+      }
+    } finally {
+      e.target.value = "";
+      setAvatarUploading(false);
+      setLoading(false);
+    }
   };
 
   // Password change submit handler
@@ -1005,9 +1026,15 @@ export function ProfilePage({
                     </span>
                   </div>
                 )}
-                {/* Camera hover icon */}
-                <div className="absolute inset-0 bg-black/40 rounded-2xl flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                  <Camera size={16} className="text-white" />
+                {/* Camera hover icon / uploading spinner */}
+                <div className={`absolute inset-0 bg-black/40 rounded-2xl flex items-center justify-center transition-opacity ${
+                  avatarUploading ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                }`}>
+                  {avatarUploading ? (
+                    <span className="w-5 h-5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <Camera size={16} className="text-white" />
+                  )}
                 </div>
                 {/* Visible Camera badge overlay */}
                 <div className="absolute -bottom-1 -right-1 w-6 h-6 bg-[#16A34A] border-2 border-white rounded-lg flex items-center justify-center shadow-md">
@@ -1047,6 +1074,32 @@ export function ProfilePage({
               </div>
             </div>
           </div>
+
+          {avatarFeedback && (
+            <div
+              className={`mb-4 px-4 py-3 rounded-2xl border text-[12px] font-medium flex items-center justify-between gap-2 ${
+                avatarFeedback.type === "success"
+                  ? "bg-green-50 border-green-200 text-[#16A34A]"
+                  : "bg-red-50 border-red-200 text-red-600"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                {avatarFeedback.type === "success" ? (
+                  <CheckCircle2 size={15} className="flex-shrink-0" />
+                ) : (
+                  <AlertCircle size={15} className="flex-shrink-0" />
+                )}
+                {avatarFeedback.message}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAvatarFeedback(null)}
+                className="opacity-70 hover:opacity-100 flex-shrink-0"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
 
           <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden mb-4">
             <div className="px-5 py-3.5 border-b border-gray-50 flex items-center justify-between">
@@ -2214,11 +2267,15 @@ export function ProfilePage({
               </div>
               <button
                 type="button"
+                disabled={avatarUploading}
                 onClick={() => fileInputRef.current?.click()}
-                className="mt-2 text-[11px] font-bold text-[#16A34A] hover:text-[#0d9240] transition-colors"
+                className="mt-2 text-[11px] font-bold text-[#16A34A] hover:text-[#0d9240] transition-colors disabled:opacity-50"
               >
-                Ganti Foto Profil
+                {avatarUploading ? "Mengompres & Mengunggah..." : "Ganti Foto Profil"}
               </button>
+              <p className="text-[10px] text-gray-400 mt-0.5 text-center">
+                Otomatis dikompres · Maks. 2 MB (JPG, PNG, WEBP)
+              </p>
             </div>
 
             {editProfileError && (

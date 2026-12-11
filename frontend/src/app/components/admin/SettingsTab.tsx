@@ -6,6 +6,7 @@ import {
 import logoImg from '../../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
 import { settingApi, profileApi } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
+import { compressImageToDataUrl, formatBytesLabel } from '../../../utils/imageCompression';
 
 // ── System Status Modal ────────────────────────────────────────────────
 function SystemStatusModal({
@@ -83,6 +84,9 @@ export function SettingsTab() {
   const [username, setUsername]       = useState('admin');
   const [profilePicPreview, setProfilePicPreview] = useState<string | null>(null);
   const [profilePicBase64, setProfilePicBase64]   = useState<string | null | undefined>(undefined);
+  const [avatarProcessing, setAvatarProcessing]   = useState(false);
+  const [avatarInfo, setAvatarInfo]               = useState('');
+  const [profileError, setProfileError]           = useState('');
   const avatarFileRef                 = useRef<HTMLInputElement>(null);
   const [oldPass, setOldPass]         = useState('');
   const [newPass, setNewPass]         = useState('');
@@ -299,31 +303,41 @@ export function SettingsTab() {
     }
   };
 
-  const handleAvatarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
-      alert('Format file foto harus PNG, JPG, JPEG, atau WEBP.');
-      return;
+    setProfileError('');
+    setAvatarInfo('');
+    setAvatarProcessing(true);
+    try {
+      const result = await compressImageToDataUrl(file);
+      setProfilePicPreview(result.dataUrl);
+      setProfilePicBase64(result.dataUrl);
+      setAvatarInfo(
+        result.wasCompressed
+          ? `Siap disimpan (dikompres otomatis ${formatBytesLabel(result.originalBytes)} → ${formatBytesLabel(result.compressedBytes)})`
+          : `Siap disimpan (${formatBytesLabel(result.compressedBytes)})`,
+      );
+    } catch (err: any) {
+      setProfileError(err?.message ?? 'Gagal memproses foto profil.');
+    } finally {
+      e.target.value = '';
+      setAvatarProcessing(false);
     }
-    const reader = new FileReader();
-    reader.onload = ev => {
-      const result = ev.target?.result as string;
-      setProfilePicPreview(result);
-      setProfilePicBase64(result);
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleRemoveAvatar = () => {
     setProfilePicPreview(null);
     setProfilePicBase64(null);
+    setAvatarInfo('');
+    setProfileError('');
     if (avatarFileRef.current) avatarFileRef.current.value = '';
   };
 
   // ── Handlers ──
   const saveProfile = async () => {
     setProfileSaved(false);
+    setProfileError('');
     try {
       const payload: any = { name, email, username };
       if (profilePicBase64 !== undefined) {
@@ -333,12 +347,13 @@ export function SettingsTab() {
       if (res.success) {
         setProfileSaved(true);
         setProfilePicBase64(undefined);
+        setAvatarInfo('');
         await refreshUser();
         setTimeout(() => setProfileSaved(false), 3000);
       }
     } catch (err: any) {
       console.error(err);
-      alert(err?.message ?? 'Gagal memperbarui profil.');
+      setProfileError(err?.message ?? 'Gagal memperbarui profil.');
     }
   };
 
@@ -762,7 +777,8 @@ export function SettingsTab() {
                   htmlFor="admin-avatar-input"
                   className="inline-flex items-center gap-1.5 px-3 py-1 bg-white hover:bg-gray-100 border border-gray-200 text-gray-700 rounded-lg text-[11px] font-bold cursor-pointer shadow-2xs transition-all"
                 >
-                  <Upload size={12} className="text-[#16A34A]" /> {profilePicPreview ? 'Ubah Foto' : 'Unggah Foto'}
+                  <Upload size={12} className="text-[#16A34A]" />{' '}
+                  {avatarProcessing ? 'Mengompres...' : profilePicPreview ? 'Ubah Foto' : 'Unggah Foto'}
                 </label>
                 {profilePicPreview && (
                   <button
@@ -774,8 +790,19 @@ export function SettingsTab() {
                   </button>
                 )}
               </div>
+              <p className="text-[10px] text-gray-400 mt-1">
+                Otomatis dikompres · Maks. 2 MB (JPG, PNG, WEBP)
+              </p>
+              {avatarInfo && (
+                <p className="text-[10.5px] font-semibold text-[#16A34A] mt-0.5">{avatarInfo}</p>
+              )}
             </div>
           </div>
+          {profileError && (
+            <div className="flex items-center gap-2 bg-red-50 border border-red-100 text-red-600 text-[12px] px-3.5 py-2.5 rounded-xl mb-4">
+              <AlertTriangle size={14} className="flex-shrink-0" /> {profileError}
+            </div>
+          )}
           <div className="space-y-4">
             <div>
               <label className="block text-[12px] font-medium text-gray-600 mb-1.5">Nama Admin</label>

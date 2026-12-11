@@ -96,43 +96,18 @@ class PublicEmployeeRegistrationController extends Controller
         // Proses penyimpanan file foto profil
         $profilePicturePath = null;
         if ($request->filled('profile_picture')) {
-            $imgData = $request->input('profile_picture');
-            if (preg_match('/^data:image\/(\w+);base64,/', $imgData, $type)) {
-                $rawBase64 = substr($imgData, strpos($imgData, ',') + 1);
-                $type      = strtolower($type[1]);
-
-                if (!in_array($type, ['jpg', 'jpeg', 'png'])) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Format foto tidak didukung. Gunakan JPG, JPEG, atau PNG.',
-                    ], 422);
-                }
-
-                $decoded = base64_decode($rawBase64, true);
-                if ($decoded === false) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'File foto tidak valid atau rusak. Silakan unggah ulang.',
-                    ], 422);
-                }
-
-                // Cek ukuran file: maksimal 2MB
-                if (strlen($decoded) > 2 * 1024 * 1024) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Ukuran foto profil maksimal 2MB. Silakan kompres atau pilih foto lain.',
-                    ], 422);
-                }
-
-                $fileName = 'profile_reg_' . uniqid() . '_' . time() . '.' . $type;
-                \Illuminate\Support\Facades\Storage::disk('public')->put('profiles/' . $fileName, $decoded);
-                $profilePicturePath = '/storage/profiles/' . $fileName;
-            } else {
+            $stored = \App\Support\ProfilePictureStorage::decodeAndStoreBase64(
+                $request->input('profile_picture'),
+                'profile_reg',
+                ['jpg', 'jpeg', 'png']
+            );
+            if (!$stored['success']) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Format data foto tidak valid. Silakan unggah ulang.',
+                    'message' => $stored['message'],
                 ], 422);
             }
+            $profilePicturePath = $stored['path'];
         }
 
         // Pastikan foto berhasil tersimpan (tidak boleh null)
@@ -360,38 +335,21 @@ class PublicEmployeeRegistrationController extends Controller
         $profilePicturePath = $reg->getRawOriginal('profile_picture');
         if ($request->filled('profile_picture')) {
             $imgData = $request->input('profile_picture');
-            // Jika base64 baru (bukan URL path lama yang dikirim balik)
-            if (preg_match('/^data:image\/(\w+);base64,/', $imgData, $type)) {
-                $rawBase64 = substr($imgData, strpos($imgData, ',') + 1);
-                $type      = strtolower($type[1]);
-
-                if (!in_array($type, ['jpg', 'jpeg', 'png'])) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Format foto tidak didukung. Gunakan JPG, JPEG, atau PNG.',
-                    ], 422);
-                }
-
-                $decoded = base64_decode($rawBase64, true);
-                if ($decoded === false) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'File foto tidak valid atau rusak. Silakan unggah ulang.',
-                    ], 422);
-                }
-
-                if (strlen($decoded) > 2 * 1024 * 1024) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Ukuran foto profil maksimal 2MB. Silakan kompres atau pilih foto lain.',
-                    ], 422);
-                }
-
-                $fileName = 'profile_reg_' . uniqid() . '_' . time() . '.' . $type;
-                \Illuminate\Support\Facades\Storage::disk('public')->put('profiles/' . $fileName, $decoded);
-                $profilePicturePath = '/storage/profiles/' . $fileName;
-            }
             // Jika dikirim ulang sebagai URL path lama, tetap pakai nilai lama (sudah di-set di atas)
+            if (!str_starts_with($imgData, 'http') && !str_starts_with($imgData, '/storage/')) {
+                $stored = \App\Support\ProfilePictureStorage::decodeAndStoreBase64(
+                    $imgData,
+                    'profile_reg',
+                    ['jpg', 'jpeg', 'png']
+                );
+                if (!$stored['success']) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $stored['message'],
+                    ], 422);
+                }
+                $profilePicturePath = $stored['path'];
+            }
         }
 
         // Tidak boleh submit revisi tanpa foto sama sekali
