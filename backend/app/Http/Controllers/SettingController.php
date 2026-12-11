@@ -50,6 +50,7 @@ class SettingController extends Controller
         'hospital_longitude',
         'attendance_radius_meters',
         'enable_gps_validation',     // Status keaktifan validasi radius GPS (1 = aktif, 0 = nonaktif)
+        'gps_geofence_mode',         // Mode evaluasi geofence: 'strict' | 'tolerant'
         'gps_max_accuracy_meters',   // Ketidakpastian maksimum sampel GPS (default: 100 meter)
         'gps_max_age_seconds',       // Umur maksimum sampel GPS sebelum dianggap cache/lama
         // ── Toleransi Check-in & Jendela Absen Baru ──
@@ -128,7 +129,8 @@ class SettingController extends Controller
             'hospital_longitude' => 'sometimes|numeric',
             'attendance_radius_meters' => 'sometimes|integer|min:1|max:50000',
             'enable_gps_validation' => 'sometimes|in:0,1',
-            'gps_max_accuracy_meters' => 'sometimes|numeric|min:10|max:1000',
+            'gps_geofence_mode' => 'sometimes|in:strict,tolerant',
+            'gps_max_accuracy_meters' => 'sometimes|numeric|min:10|max:2000',
             'gps_max_age_seconds' => 'sometimes|integer|min:5|max:300',
             // Toleransi Check-in & Jendela Absen Baru
             'checkin_tolerance_minutes' => 'sometimes|integer|min:0|max:1440',
@@ -261,6 +263,7 @@ class SettingController extends Controller
             'hospital_longitude' => '95.33486560781716',
             'attendance_radius_meters' => '100',
             'enable_gps_validation' => '1',
+            'gps_geofence_mode' => 'strict',
             'gps_max_accuracy_meters' => '100',
             'gps_max_age_seconds' => '30',
             'notif_email' => '1',

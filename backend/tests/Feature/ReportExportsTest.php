@@ -7,10 +7,14 @@ use App\Models\Attendance;
 use App\Models\Department;
 use App\Models\DisciplinarySanction;
 use App\Models\Employee;
+use App\Models\Holiday;
+use App\Models\LeaveRequest;
+use App\Models\OvertimeRequest;
 use App\Models\ResignationRequest;
 use App\Models\Schedule;
 use App\Models\Setting;
 use App\Models\User;
+use App\Support\AttendanceRules;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -267,5 +271,367 @@ class ReportExportsTest extends TestCase
         $attRes->assertOk()->assertJson(['success' => true]);
         $this->assertSame(1000, $attRes->json('meta.per_page'));
         $this->assertGreaterThanOrEqual(20, count($attRes->json('data')));
+    }
+
+    public function test_december_2026_history_and_monthly_rekap_avoid_n_plus_one_queries_for_incomplete_attendance(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-11 10:00:00', 'Asia/Jakarta'));
+
+        $admin = User::factory()->create(['role' => 'admin']);
+        $deptUmum = Department::create(['name' => 'Umum']);
+        $deptPoli = Department::create(['name' => 'Poli Kebidanan']);
+
+        $parentReguler = Schedule::create([
+            'name' => 'Reguler RS',
+            'start_time' => null,
+            'end_time' => null,
+            'parent_id' => null,
+        ]);
+        Schedule::create([
+            'name' => 'Senin-Jumat',
+            'start_time' => '08:00:00',
+            'end_time' => '16:00:00',
+            'parent_id' => $parentReguler->id,
+        ]);
+        Schedule::create([
+            'name' => 'Sabtu Khusus',
+            'start_time' => '08:00:00',
+            'end_time' => '13:00:00',
+            'parent_id' => $parentReguler->id,
+        ]);
+
+        Holiday::create([
+            'date' => '2026-12-25',
+            'name' => 'Hari Raya Natal',
+        ]);
+
+        $employees = [];
+        for ($i = 1; $i <= 15; $i++) {
+            $u = User::factory()->create(['name' => sprintf('Pegawai %02d', $i), 'role' => 'employee']);
+            $emp = Employee::create([
+                'user_id' => $u->id,
+                'department_id' => $i <= 8 ? $deptUmum->id : $deptPoli->id,
+                'nik_ktp' => sprintf('110099880000%04d', $i),
+                'status' => 'active',
+            ]);
+
+            foreach (['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'] as $dayName) {
+                $emp->schedules()->attach($parentReguler->id, ['day_of_week' => $dayName]);
+            }
+
+            // Lupa checkout pada 2026-12-01 (tanpa schedule_id) dan aktif sedang shift pada 2026-12-11
+            Attendance::create([
+                'employee_id' => $emp->id,
+                'schedule_id' => null,
+                'date' => '2026-12-01',
+                'check_in' => '08:02:00',
+                'check_out' => null,
+                'status' => 'hadir',
+            ]);
+
+            if ($i <= 10) {
+                Attendance::create([
+                    'employee_id' => $emp->id,
+                    'schedule_id' => null,
+                    'date' => '2026-12-11',
+                    'check_in' => '08:00:00',
+                    'check_out' => null,
+                    'status' => 'hadir',
+                ]);
+            }
+
+            $employees[] = $emp;
+        }
+
+        // Pegawai #1 punya pulang cepat, kerja libur, cuti lintas bulan diperpendek, dan pengajuan lembur
+        $firstEmp = $employees[0];
+        Attendance::create([
+            'employee_id' => $firstEmp->id,
+            'date' => '2026-12-04',
+            'check_in' => '08:00:00',
+            'check_out' => '15:00:00',
+            'status' => 'hadir',
+            'is_early_checkout' => true,
+            'is_holiday_work' => true,
+        ]);
+
+        LeaveRequest::create([
+            'employee_id' => $employees[1]->id,
+            'type' => 'cuti',
+            'start_date' => '2026-11-30',
+            'end_date' => '2026-12-05',
+            'actual_end_date' => '2026-12-03',
+            'reason' => 'Cuti tahunan',
+            'status' => 'approved',
+        ]);
+
+        OvertimeRequest::create([
+            'employee_id' => $firstEmp->id,
+            'date' => '2026-12-07',
+            'reason' => 'Lembur sore',
+            'photo_url' => '/storage/dummy.jpg',
+            'location_note' => 'RSUCL',
+            'status' => 'approved',
+            'start_time' => '17:00',
+            'end_time' => '19:00',
+        ]);
+
+        OvertimeRequest::create([
+            'employee_id' => $firstEmp->id,
+            'date' => '2026-12-08',
+            'reason' => 'Input jam invalid',
+            'photo_url' => '/storage/dummy.jpg',
+            'location_note' => 'RSUCL',
+            'status' => 'approved',
+            'start_time' => '99:99',
+            'end_time' => 'invalid',
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $historyRes = $this->getJson('/api/attendance/history?month=12&year=2026');
+        $historyQueries = count(DB::getQueryLog());
+
+        $historyRes->assertOk()->assertJson(['success' => true]);
+        $this->assertLessThanOrEqual(25, $historyQueries, "History bulanan tidak boleh memicu N+1 query (tercatat {$historyQueries} query).");
+
+        $historyData = collect($historyRes->json('data'));
+        $dec1 = $historyData->first(fn ($r) => $r['employee_id'] === $firstEmp->id && $r['date'] === '2026-12-01');
+        $dec11CheckedIn = $historyData->first(fn ($r) => $r['employee_id'] === $firstEmp->id && $r['date'] === '2026-12-11');
+        $dec11NotCheckedIn = $historyData->first(fn ($r) => $r['employee_id'] === $employees[12]->id && $r['date'] === '2026-12-11');
+
+        $this->assertNotNull($dec1);
+        $this->assertSame('tidak_lengkap', $dec1['display_status']);
+        $this->assertNotNull($dec11CheckedIn);
+        $this->assertSame('hadir', $dec11CheckedIn['display_status']);
+        $this->assertNotNull($dec11NotCheckedIn);
+        $this->assertSame('belum_hadir', $dec11NotCheckedIn['status']);
+
+        DB::flushQueryLog();
+        $rekapRes = $this->getJson('/api/reports/monthly-rekap?month=12&year=2026');
+        $rekapQueries = count(DB::getQueryLog());
+        DB::disableQueryLog();
+
+        $rekapRes->assertOk()->assertJson(['success' => true]);
+        $this->assertLessThanOrEqual(25, $rekapQueries, "Monthly rekap tidak boleh memicu N+1 query (tercatat {$rekapQueries} query).");
+
+        $firstRekap = collect($rekapRes->json('data'))->firstWhere('nik_ktp', $firstEmp->nik_ktp);
+        $secondRekap = collect($rekapRes->json('data'))->firstWhere('nik_ktp', $employees[1]->nik_ktp);
+        $this->assertNotNull($firstRekap);
+        $this->assertSame(120, $firstRekap['overtime_minutes']);
+        $this->assertSame(1, $firstRekap['early_checkout_count']);
+        $this->assertSame(1, $firstRekap['holiday_work_days']);
+        $this->assertNotNull($secondRekap);
+        $this->assertSame(2, $secondRekap['cuti']); // 2 Dec & 3 Dec (1 Dec sudah memiliki attendance)
+    }
+
+    public function test_monthly_reports_handle_malformed_schedule_and_overtime_times_gracefully(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-11 10:00:00', 'Asia/Jakarta'));
+
+        $admin = User::factory()->create(['role' => 'admin']);
+        $dept = Department::create(['name' => 'Laboratorium']);
+        $empUser = User::factory()->create(['name' => 'Analis Lab', 'role' => 'employee']);
+        $emp = Employee::create([
+            'user_id' => $empUser->id,
+            'department_id' => $dept->id,
+            'nik_ktp' => '1100776655440001',
+            'status' => 'active',
+        ]);
+
+        // Simpan schedule dengan format waktu tidak valid via raw insert (bypass mutator/validasi request)
+        $badSchedId = DB::table('schedules')->insertGetId([
+            'name' => 'Shift Malam Khusus',
+            'start_time' => '24:00:00',
+            'end_time' => 'invalid-time',
+            'checkin_window_end_time' => 'bad-window',
+            'shift_type' => 'normal',
+            'status' => 'approved',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $emp->schedules()->attach($badSchedId, ['day_of_week' => 'Jumat']);
+        $emp->schedules()->attach($badSchedId, ['day_of_week' => 'Kamis']);
+
+        $attOpen = Attendance::create([
+            'employee_id' => $emp->id,
+            'schedule_id' => $badSchedId,
+            'date' => '2026-12-10',
+            'check_in' => '20:00:00',
+            'check_out' => null,
+            'status' => 'hadir',
+        ]);
+
+        $this->assertTrue(AttendanceRules::isAttendanceIncomplete(
+            $attOpen->load('schedule'),
+            $emp,
+            Carbon::parse('2026-12-11 18:00:00', 'Asia/Jakarta')
+        ));
+
+        Sanctum::actingAs($admin);
+
+        // Pada Jumat 2026-12-11 pegawai belum absen -> memicu cabang $date->isToday() dengan schedule waktu malformed
+        $this->getJson('/api/attendance/history?month=12&year=2026')
+            ->assertOk()
+            ->assertJson(['success' => true]);
+
+        $this->getJson('/api/reports/monthly-rekap?month=12&year=2026')
+            ->assertOk()
+            ->assertJson(['success' => true]);
+    }
+
+    public function test_status_summary_and_history_report_available_schedules_and_filters_by_schedule(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-11 10:00:00', 'Asia/Jakarta'));
+
+        $admin = User::factory()->create(['role' => 'admin']);
+        $deptPoli = Department::create(['name' => 'Poli Anak']);
+        $deptIgd = Department::create(['name' => 'IGD']);
+
+        $parentReguler = Schedule::create([
+            'name' => 'Reguler RS',
+            'start_time' => null,
+            'end_time' => null,
+            'parent_id' => null,
+        ]);
+        $childWeekday = Schedule::create([
+            'name' => 'Reguler Senin-Jumat',
+            'start_time' => '08:30:00',
+            'end_time' => '17:00:00',
+            'parent_id' => $parentReguler->id,
+        ]);
+        Schedule::create([
+            'name' => 'Sabtu',
+            'start_time' => '08:30:00',
+            'end_time' => '14:00:00',
+            'parent_id' => $parentReguler->id,
+        ]);
+
+        $shiftPagi = Schedule::create([
+            'name' => 'Shift Pagi',
+            'start_time' => '08:00:00',
+            'end_time' => '14:00:00',
+        ]);
+        $shiftMalam = Schedule::create([
+            'name' => 'Shift Malam',
+            'start_time' => '20:00:00',
+            'end_time' => '08:00:00',
+        ]);
+        $shiftLibur = Schedule::create([
+            'name' => 'Libur / OFF',
+            'start_time' => null,
+            'end_time' => null,
+        ]);
+
+        $mkEmp = function (string $name, Department $dept) {
+            return Employee::create([
+                'user_id' => User::factory()->create(['name' => $name, 'role' => 'employee'])->id,
+                'department_id' => $dept->id,
+                'nik_ktp' => 'SCHED-'.uniqid(),
+                'status' => 'active',
+            ]);
+        };
+
+        $emp1 = $mkEmp('Pegawai Satu', $deptPoli);
+        $emp2 = $mkEmp('Pegawai Dua', $deptPoli);
+        $emp3 = $mkEmp('Pegawai Tiga', $deptIgd);
+        $emp4 = $mkEmp('Pegawai Empat', $deptIgd);
+        $emp5 = $mkEmp('Pegawai Lima', $deptIgd);
+
+        $emp1->schedules()->attach($parentReguler->id, ['day_of_week' => 'Jumat']);
+        $emp2->schedules()->attach($parentReguler->id, ['day_of_week' => 'Jumat']);
+        $emp3->schedules()->attach($shiftPagi->id, ['day_of_week' => 'Jumat']);
+        $emp5->schedules()->attach($shiftPagi->id, ['day_of_week' => 'Jumat']);
+
+        // Roster spesifik tanggal 2026-12-11 (Jumat): emp4 Shift Malam, emp5 override Libur / OFF
+        DB::table('employee_schedule')->insert([
+            [
+                'employee_id' => $emp4->id,
+                'schedule_id' => $shiftMalam->id,
+                'day_of_week' => null,
+                'work_date' => '2026-12-11',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'employee_id' => $emp5->id,
+                'schedule_id' => $shiftLibur->id,
+                'day_of_week' => null,
+                'work_date' => '2026-12-11',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+
+        Attendance::create([
+            'employee_id' => $emp1->id,
+            'schedule_id' => $childWeekday->id,
+            'date' => '2026-12-11',
+            'check_in' => '08:25:00',
+            'status' => 'hadir',
+        ]);
+        LeaveRequest::create([
+            'employee_id' => $emp2->id,
+            'type' => 'cuti',
+            'start_date' => '2026-12-11',
+            'end_date' => '2026-12-11',
+            'reason' => 'Cuti keluarga',
+            'status' => 'approved',
+        ]);
+        Attendance::create([
+            'employee_id' => $emp3->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-12-11',
+            'check_in' => '08:30:00',
+            'status' => 'telat',
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        $sumRes = $this->getJson('/api/attendance/status-summary?date=2026-12-11');
+        $sumRes->assertOk()->assertJson([
+            'success' => true,
+            'data' => [
+                'hadir' => 1,
+                'terlambat' => 1,
+                'cuti' => 1,
+                'belum_hadir' => 1,
+                'alpha' => 0,
+                'schedule_summary' => [
+                    'mode' => 'daily',
+                    'total_pegawai_aktif' => 5,
+                    'terjadwal' => 4,
+                    'bisa_absen' => 3,
+                    'libur_atau_tanpa_jadwal' => 1,
+                    'schedule_count' => 3,
+                ],
+            ],
+        ]);
+
+        $schedules = collect($sumRes->json('data.schedule_summary.schedules'))->keyBy('schedule_id');
+        $this->assertSame(2, $schedules[$childWeekday->id]['scheduled_employees']);
+        $this->assertSame(1, $schedules[$childWeekday->id]['checked_in']);
+        $this->assertSame(1, $schedules[$childWeekday->id]['cuti']);
+        $this->assertSame(1, $schedules[$shiftMalam->id]['scheduled_employees']);
+        $this->assertSame(1, $schedules[$shiftMalam->id]['belum_hadir']);
+
+        // Filter riwayat tabel berdasarkan Shift Malam -> hanya Pegawai Empat (belum_hadir)
+        $malamRes = $this->getJson('/api/attendance?date=2026-12-11&schedule_id='.$shiftMalam->id);
+        $malamRes->assertOk()->assertJson(['success' => true]);
+        $malamRows = $malamRes->json('data');
+        $this->assertCount(1, $malamRows);
+        $this->assertSame($emp4->id, $malamRows[0]['employee_id']);
+        $this->assertSame('belum_hadir', $malamRows[0]['status']);
+
+        // Filter departemen IGD saja -> 3 aktif, 2 terjadwal, 1 libur, 2 jadwal aktif
+        $igdRes = $this->getJson('/api/attendance/status-summary?date=2026-12-11&department_id='.$deptIgd->id);
+        $igdRes->assertOk()->assertJsonPath('data.schedule_summary.total_pegawai_aktif', 3)
+            ->assertJsonPath('data.schedule_summary.terjadwal', 2)
+            ->assertJsonPath('data.schedule_summary.bisa_absen', 2)
+            ->assertJsonPath('data.schedule_summary.libur_atau_tanpa_jadwal', 1)
+            ->assertJsonPath('data.schedule_summary.schedule_count', 2);
     }
 }

@@ -17,6 +17,8 @@ class AttendanceRules
 
     public const DEFAULT_GPS_MAX_AGE_SECONDS = 30;
 
+    public const DEFAULT_GPS_GEOFENCE_MODE = 'strict';
+
     public const GPS_FUTURE_TOLERANCE_SECONDS = 10;
 
     /**
@@ -79,6 +81,23 @@ class AttendanceRules
         return is_finite($configured) && $configured > 0
             ? $configured
             : self::DEFAULT_GPS_MAX_ACCURACY_METERS;
+    }
+
+    /**
+     * Mode evaluasi geofence:
+     * - 'strict': seluruh rentang ketidakpastian (jarak + akurasi) harus masuk radius.
+     * - 'tolerant': cukup rentang terdekat (jarak - akurasi <= radius), ramah GPS indoor HP lama/iPhone.
+     */
+    public static function gpsGeofenceMode(): string
+    {
+        $configured = strtolower(trim((string) Setting::get(
+            'gps_geofence_mode',
+            self::DEFAULT_GPS_GEOFENCE_MODE
+        )));
+
+        return in_array($configured, ['strict', 'tolerant'], true)
+            ? $configured
+            : self::DEFAULT_GPS_GEOFENCE_MODE;
     }
 
     /**
@@ -285,8 +304,11 @@ class AttendanceRules
         );
         $nearestDistance = max(0.0, $distance - $accuracy);
         $farthestDistance = $distance + $accuracy;
+        $mode = self::gpsGeofenceMode();
 
-        if ($farthestDistance <= $radius) {
+        if ($mode === 'tolerant') {
+            $status = $nearestDistance <= $radius ? 'inside' : 'outside';
+        } elseif ($farthestDistance <= $radius) {
             $status = 'inside';
         } elseif ($nearestDistance > $radius) {
             $status = 'outside';
@@ -296,6 +318,7 @@ class AttendanceRules
 
         return [
             'status' => $status,
+            'mode' => $mode,
             'is_within' => $status === 'inside',
             'distance_meters' => $distance,
             'accuracy_meters' => $accuracy,
@@ -473,71 +496,21 @@ class AttendanceRules
 
         $shifts = [];
 
-        $expandSchedule = function ($sched) use ($dayOfWeek, $employee) {
+        $expandSchedule = function ($sched) use ($date, $employee) {
             if (! $sched) {
                 return [];
             }
-            if ($sched->parent_id === null && $sched->children()->exists()) {
-                $children = $sched->children()->get();
 
-                // Master LJ global berlaku sebagai status bebas tugas pada hari
-                // apa pun, termasuk Minggu. Jangan terapkan pemilihan nama hari.
-                if (LiburJagaSchedule::isName($sched->name)) {
-                    return $children->values()->all();
-                }
+            $hasChildren = $sched->relationLoaded('children')
+                ? $sched->children->isNotEmpty()
+                : $sched->children()->exists();
 
-                if ($dayOfWeek === 6) {
-                    $regularSaturday = $children->filter(function ($child) {
-                        $name = strtolower($child->name ?? '');
+            if ($sched->parent_id === null && $hasChildren) {
+                $children = $sched->relationLoaded('children')
+                    ? $sched->children
+                    : $sched->children()->get();
 
-                        return str_contains($name, 'sabtu') && ! str_contains($name, 'khusus');
-                    });
-                    if ($regularSaturday->isNotEmpty()) {
-                        return $regularSaturday->values()->all();
-                    }
-
-                    $satChildren = $children->filter(fn ($c) => str_contains(strtolower($c->name ?? ''), 'sabtu'));
-                    if ($satChildren->isNotEmpty()) {
-                        return $satChildren->values()->all();
-                    }
-                }
-
-                if ($dayOfWeek === 0) {
-                    $sundayChildren = $children->filter(fn ($c) => str_contains(strtolower($c->name ?? ''), 'minggu'));
-                    if ($sundayChildren->isNotEmpty()) {
-                        return $sundayChildren->values()->all();
-                    }
-
-                    // Jika sub-shift tidak memiliki penamaan hari spesifik (seperti shift 24 jam Pagi/Siang/Malam),
-                    // dan unit/pegawai bekerja di hari Minggu, jangan kosongkan sub-shift
-                    $hasDaySpecificChildren = $children->contains(function ($child) {
-                        $name = strtolower($child->name ?? '');
-                        return str_contains($name, 'senin')
-                            || str_contains($name, 'selasa')
-                            || str_contains($name, 'rabu')
-                            || str_contains($name, 'kamis')
-                            || str_contains($name, 'jumat')
-                            || str_contains($name, 'sabtu');
-                    });
-
-                    if (!$hasDaySpecificChildren && ($employee->shouldCountSundayInLeave() || ($employee->user && (bool) $employee->user->count_sunday_work))) {
-                        return $children->values()->all();
-                    }
-
-                    return [];
-                }
-
-                // Senin-Jumat tidak boleh ikut membawa sub-shift Sabtu/Minggu.
-                $weekdayChildren = $children->filter(function ($child) {
-                    $name = strtolower($child->name ?? '');
-
-                    return ! str_contains($name, 'sabtu') && ! str_contains($name, 'minggu');
-                });
-                if ($weekdayChildren->isNotEmpty()) {
-                    return $weekdayChildren->values()->all();
-                }
-
-                return $children->values()->all();
+                return self::selectChildrenForDate($children, $date, $employee, (string) ($sched->name ?? ''));
             }
 
             return [$sched];
@@ -582,7 +555,9 @@ class AttendanceRules
         }
 
         // ── Prioritas 2: Fallback ke jadwal mingguan (day_of_week) ──────────
-        $schedules = $employee->schedules()->get();
+        $schedules = $employee->relationLoaded('schedules')
+            ? $employee->schedules
+            : $employee->schedules()->get();
         $todaySchedules = $schedules->filter(function ($s) use ($dayName, $dayNameEn) {
             $dow = $s->pivot->day_of_week ?? null;
 
@@ -689,11 +664,11 @@ class AttendanceRules
         $minDiff = 99999999;
 
         foreach ($allShifts as $sched) {
-            $startTimeStr = $sched->start_time ?? '08:00:00';
-            $endTimeStr = $sched->end_time ?? '17:00:00';
+            $startTimeStr = self::normalizeTimeString($sched->start_time, '08:00:00');
+            $endTimeStr = self::normalizeTimeString($sched->end_time, '17:00:00');
 
-            $shiftStart = Carbon::parse($dateStr.' '.$startTimeStr);
-            $shiftEnd = Carbon::parse($dateStr.' '.$endTimeStr);
+            $shiftStart = Carbon::parse($dateStr.' '.$startTimeStr, 'Asia/Jakarta');
+            $shiftEnd = Carbon::parse($dateStr.' '.$endTimeStr, 'Asia/Jakarta');
 
             $startMins = (int) substr($startTimeStr, 0, 2) * 60 + (int) substr($startTimeStr, 3, 2);
             $endMins = (int) substr($endTimeStr, 0, 2) * 60 + (int) substr($endTimeStr, 3, 2);
@@ -724,8 +699,8 @@ class AttendanceRules
         // 3. Fallback: Jika tidak ada shift yang window-nya sedang aktif (misal sebelum windowStart pertama), pilih shift dengan start_time paling dekat
         if (! $bestMatch) {
             foreach ($allShifts as $sched) {
-                $startTimeStr = $sched->start_time ?? '08:00:00';
-                $shiftStart = Carbon::parse($dateStr.' '.$startTimeStr);
+                $startTimeStr = self::normalizeTimeString($sched->start_time, '08:00:00');
+                $shiftStart = Carbon::parse($dateStr.' '.$startTimeStr, 'Asia/Jakarta');
                 $diff = abs($now->timestamp - $shiftStart->timestamp);
                 if ($diff < $minDiff) {
                     $minDiff = $diff;
@@ -776,8 +751,123 @@ class AttendanceRules
      *
      * @param  mixed  $referenceTime  Waktu acuan (default Carbon::now())
      */
-    public static function isAttendanceIncomplete(Attendance $attendance, ?Employee $employee = null, $referenceTime = null): bool
+    /**
+     * Memfilter sub-shift anak sesuai hari pada tanggal yang diminta.
+     *
+     * @return array<int, Schedule>
+     */
+    public static function selectChildrenForDate(
+        iterable $children,
+        Carbon $date,
+        Employee $employee,
+        string $parentName = ''
+    ): array {
+        $childrenCol = $children instanceof \Illuminate\Support\Collection
+            ? $children
+            : collect($children);
+
+        if ($childrenCol->isEmpty()) {
+            return [];
+        }
+
+        // Master LJ global berlaku sebagai status bebas tugas pada hari
+        // apa pun, termasuk Minggu. Jangan terapkan pemilihan nama hari.
+        if ($parentName !== '' && LiburJagaSchedule::isName($parentName)) {
+            return $childrenCol->values()->all();
+        }
+
+        $dayOfWeek = $date->dayOfWeek;
+
+        if ($dayOfWeek === 6) {
+            $regularSaturday = $childrenCol->filter(function ($child) {
+                $name = strtolower($child->name ?? '');
+
+                return str_contains($name, 'sabtu') && ! str_contains($name, 'khusus');
+            });
+            if ($regularSaturday->isNotEmpty()) {
+                return $regularSaturday->values()->all();
+            }
+
+            $satChildren = $childrenCol->filter(fn ($c) => str_contains(strtolower($c->name ?? ''), 'sabtu'));
+            if ($satChildren->isNotEmpty()) {
+                return $satChildren->values()->all();
+            }
+        }
+
+        if ($dayOfWeek === 0) {
+            $sundayChildren = $childrenCol->filter(fn ($c) => str_contains(strtolower($c->name ?? ''), 'minggu'));
+            if ($sundayChildren->isNotEmpty()) {
+                return $sundayChildren->values()->all();
+            }
+
+            // Jika sub-shift tidak memiliki penamaan hari spesifik (seperti shift 24 jam Pagi/Siang/Malam),
+            // dan unit/pegawai bekerja di hari Minggu, jangan kosongkan sub-shift.
+            $hasDaySpecificChildren = $childrenCol->contains(function ($child) {
+                $name = strtolower($child->name ?? '');
+
+                return str_contains($name, 'senin')
+                    || str_contains($name, 'selasa')
+                    || str_contains($name, 'rabu')
+                    || str_contains($name, 'kamis')
+                    || str_contains($name, 'jumat')
+                    || str_contains($name, 'sabtu');
+            });
+
+            if (! $hasDaySpecificChildren && ($employee->shouldCountSundayInLeave() || ($employee->user && (bool) $employee->user->count_sunday_work))) {
+                return $childrenCol->values()->all();
+            }
+
+            return [];
+        }
+
+        // Senin-Jumat tidak boleh ikut membawa sub-shift Sabtu/Minggu.
+        $weekdayChildren = $childrenCol->filter(function ($child) {
+            $name = strtolower($child->name ?? '');
+
+            return ! str_contains($name, 'sabtu') && ! str_contains($name, 'minggu');
+        });
+        if ($weekdayChildren->isNotEmpty()) {
+            return $weekdayChildren->values()->all();
+        }
+
+        return $childrenCol->values()->all();
+    }
+
+    /**
+     * Menormalisasi string waktu "HH:mm" atau "HH:mm:ss" secara aman agar tidak melempar
+     * Carbon InvalidFormatException pada data waktu yang kosong atau tidak standar.
+     */
+    public static function normalizeTimeString(?string $time, string $fallback = '17:00:00'): string
     {
+        $raw = trim((string) $time);
+        if ($raw === '') {
+            return $fallback;
+        }
+
+        if (preg_match('/^(\d{1,2})[:.](\d{2})(?:[:.](\d{2}))?/', $raw, $matches)) {
+            $hour = (int) $matches[1];
+            $minute = (int) $matches[2];
+            $second = isset($matches[3]) ? (int) $matches[3] : 0;
+
+            if ($hour >= 0 && $hour <= 23 && $minute >= 0 && $minute <= 59 && $second >= 0 && $second <= 59) {
+                return sprintf('%02d:%02d:%02d', $hour, $minute, $second);
+            }
+        }
+
+        return $fallback;
+    }
+
+    /**
+     * Menentukan apakah catatan absensi masuk (belum checkout) sudah tergolong "tidak lengkap" (lupa checkout).
+     * Mengembalikan true jika pegawai sudah check-in, belum check-out, dan $referenceTime telah melewati
+     * jam berakhir shift seharusnya untuk tanggal absensi tersebut.
+     */
+    public static function isAttendanceIncomplete(
+        Attendance $attendance,
+        ?Employee $employee = null,
+        $referenceTime = null,
+        ?object $resolvedShift = null
+    ): bool {
         if ($attendance->check_out !== null) {
             return false;
         }
@@ -790,24 +880,40 @@ class AttendanceRules
             return false;
         }
 
-        $ref = $referenceTime ? Carbon::parse($referenceTime) : Carbon::now('Asia/Jakarta');
-        $attendanceDate = Carbon::parse($attendance->date);
+        try {
+            $ref = $referenceTime ? Carbon::parse($referenceTime, 'Asia/Jakarta') : Carbon::now('Asia/Jakarta');
+            $attendanceDate = Carbon::parse($attendance->date, 'Asia/Jakarta');
+        } catch (\Throwable) {
+            return false;
+        }
 
         // Jika waktu acuan di hari sebelum hari absensi, belum incomplete
         if ($ref->toDateString() < $attendanceDate->toDateString()) {
             return false;
         }
 
-        // Resolusi shift pegawai untuk hari tersebut
-        $todayShift = self::resolveShiftFor($employee, $attendanceDate);
-        $endTimeStr = $todayShift?->end_time ?: '17:00:00'; // Default fallback
+        // Gunakan relasi schedule / shift yang sudah di-preload agar bebas N+1 query di loop laporan.
+        $todayShift = null;
+        if (
+            $attendance->relationLoaded('schedule')
+            && $attendance->schedule
+            && (! empty($attendance->schedule->end_time) || ! empty($attendance->schedule->start_time))
+        ) {
+            $todayShift = $attendance->schedule;
+        } elseif ($resolvedShift !== null && (! empty($resolvedShift->end_time) || ! empty($resolvedShift->start_time))) {
+            $todayShift = $resolvedShift;
+        } else {
+            $todayShift = self::resolveShiftFor($employee, $attendanceDate);
+        }
+
+        $endTimeStr = self::normalizeTimeString($todayShift?->end_time, '17:00:00');
+        $startTimeStr = self::normalizeTimeString($todayShift?->start_time, '08:30:00');
 
         // Bentuk Carbon instance untuk jam berakhir shift pada tanggal absensi
-        $shiftEnd = Carbon::parse($attendanceDate->toDateString().' '.$endTimeStr);
+        $shiftEnd = Carbon::parse($attendanceDate->toDateString().' '.$endTimeStr, 'Asia/Jakarta');
 
         // Penanganan jika shift start > shift end (shift malam melewati tengah malam)
-        $startTimeStr = $todayShift?->start_time ?: '08:30:00';
-        $shiftStart = Carbon::parse($attendanceDate->toDateString().' '.$startTimeStr);
+        $shiftStart = Carbon::parse($attendanceDate->toDateString().' '.$startTimeStr, 'Asia/Jakarta');
         if ($shiftEnd->lte($shiftStart)) {
             $shiftEnd->addDay();
         }

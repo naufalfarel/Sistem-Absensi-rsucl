@@ -21,7 +21,6 @@ import {
 } from "lucide-react";
 import {
   GPS_MAX_ACCURACY_METERS,
-  GPS_MAX_LOCATION_AGE_MS,
   useRealtimeGps,
 } from "../../hooks/useRealtimeGps";
 import {
@@ -91,11 +90,44 @@ function getGpsGeofenceState(
   distance: number | null,
   accuracy: number | null,
   radius: number,
+  mode: "strict" | "tolerant" = "strict",
 ): GpsGeofenceState {
   if (distance === null || accuracy === null) return "unavailable";
+  if (mode === "tolerant") {
+    return Math.max(0, distance - accuracy) <= radius ? "inside" : "outside";
+  }
   if (distance + accuracy <= radius) return "inside";
   if (Math.max(0, distance - accuracy) > radius) return "outside";
   return "uncertain";
+}
+
+function getDeviceGpsTip(): { title: string; body: string } {
+  if (typeof navigator === "undefined") {
+    return {
+      title: "Tips Lokasi",
+      body: "Aktifkan GPS & Wi-Fi lalu ketuk Stabilkan GPS di dekat jendela atau area terbuka.",
+    };
+  }
+  const ua = navigator.userAgent || "";
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (isIos) {
+    return {
+      title: "Panduan Khusus iPhone / iOS",
+      body: "Buka Pengaturan → Privasi & Keamanan → Layanan Lokasi → Safari/Chrome, pastikan 'Lokasi Tepat' (Precise Location) AKTIF, nyalakan Wi-Fi, lalu ketuk Stabilkan GPS.",
+    };
+  }
+  if (/Android/i.test(ua)) {
+    return {
+      title: "Panduan Khusus HP Android",
+      body: "Pastikan izin Lokasi browser 'Izinkan/Tepat', aktifkan mode Akurasi Tinggi, dan hidupkan Wi-Fi (tanpa perlu tersambung) agar titik RS cepat terkunci, lalu ketuk Stabilkan GPS.",
+    };
+  }
+  return {
+    title: "Tips Perbaikan Sinyal Lokasi",
+    body: "Pastikan izin lokasi browser aktif dan Wi-Fi menyala, atau mendekat ke jendela/area terbuka lalu ketuk Stabilkan GPS.",
+  };
 }
 
 // ── Time logic ─────────────────────────────────────────────────────────
@@ -146,6 +178,9 @@ interface ShiftSettings {
   hospital_lng: number;
   gps_radius: number;
   enable_gps_validation?: boolean;
+  gps_geofence_mode: "strict" | "tolerant";
+  gps_max_accuracy_meters: number;
+  gps_max_age_seconds: number;
   isOvernight: boolean; // shift lintas tengah malam (mis. Malam 21:00-07:00)
   isOpenWrapped: boolean; // checkin_open jatuh di hari sebelumnya (mis. shift 02:00 → open 23:30)
   shift_start: string; // jam mulai shift asli, untuk tampilan label
@@ -167,6 +202,9 @@ const DEFAULT_SHIFT: ShiftSettings = {
   hospital_lng: 95.33486560781716,
   gps_radius: 100,
   enable_gps_validation: true,
+  gps_geofence_mode: "strict",
+  gps_max_accuracy_meters: 100,
+  gps_max_age_seconds: 30,
   isOvernight: false,
   isOpenWrapped: false,
   shift_start: "08:00",
@@ -699,6 +737,7 @@ function GPSCard({
   isLocationReady,
   isStabilizing,
   locationAgeMs,
+  maxAccuracyMeters = GPS_MAX_ACCURACY_METERS,
   gpsErrorMsg,
   geofenceState,
   inGeofence,
@@ -720,6 +759,7 @@ function GPSCard({
   isLocationReady: boolean;
   isStabilizing: boolean;
   locationAgeMs: number | null;
+  maxAccuracyMeters?: number;
   gpsErrorMsg?: string | null;
   geofenceState: GpsGeofenceState;
   inGeofence: boolean;
@@ -738,9 +778,10 @@ function GPSCard({
       ? 4
       : userLocation.accuracy <= 50
         ? 3
-        : userLocation.accuracy <= GPS_MAX_ACCURACY_METERS
+        : userLocation.accuracy <= maxAccuracyMeters
           ? 2
           : 1;
+  const deviceTip = getDeviceGpsTip();
   const gpsValidationBypassed = isDinasLuar || isGpsDisabledByAdmin;
   const isBoundaryUncertain =
     !gpsValidationBypassed && geofenceState === "uncertain";
@@ -1024,6 +1065,18 @@ function GPSCard({
             className={`w-2 h-2 rounded-full ${inGeofence ? "bg-[#16A34A] animate-pulse" : gpsNeedsAttention ? "bg-amber-500 animate-pulse" : "bg-red-500"}`}
           />
         </div>
+
+        {/* Panduan kontekstual iPhone / Android bila GPS belum presisi atau di luar area */}
+        {!gpsValidationBypassed &&
+          (!isLocationReady || !inGeofence || Boolean(gpsErrorMsg)) && (
+            <div className="mt-2.5 flex items-start gap-2 px-3 py-2.5 rounded-xl bg-blue-50/80 border border-blue-100 text-blue-900">
+              <Info size={14} className="text-blue-600 flex-shrink-0 mt-0.5" />
+              <div className="text-[10.5px] leading-relaxed">
+                <p className="font-bold text-blue-800">{deviceTip.title}</p>
+                <p className="text-blue-700 mt-0.5">{deviceTip.body}</p>
+              </div>
+            </div>
+          )}
       </div>
     </div>
   );
@@ -1229,8 +1282,13 @@ export function AttendancePage() {
   const HOSP_LAT = shiftSettings.hospital_lat;
   const HOSP_LNG = shiftSettings.hospital_lng;
   const HOSP_RADIUS = shiftSettings.gps_radius;
+  const serverMaxAgeMs = shiftSettings.gps_max_age_seconds * 1000;
+  const frontendMaxAgeMs =
+    serverMaxAgeMs > 10_000
+      ? serverMaxAgeMs - 5_000
+      : Math.max(4_000, serverMaxAgeMs - 1_000);
 
-  // Realtime GPS pelacakan presisi (Ramah iOS / iPhone)
+  // Realtime GPS pelacakan presisi (Ramah iOS / Android lama sesuai setting Admin)
   const {
     location: userLocation,
     gpsActive,
@@ -1239,8 +1297,13 @@ export function AttendancePage() {
     isLocationReady,
     isStabilizing,
     locationAgeMs,
+    maxAccuracyMeters: liveMaxAccuracyMeters,
+    maxLocationAgeMs: liveMaxLocationAgeMs,
     errorMsg: gpsErrorMsg,
-  } = useRealtimeGps();
+  } = useRealtimeGps({
+    maxAccuracyMeters: shiftSettings.gps_max_accuracy_meters,
+    maxLocationAgeMs: frontendMaxAgeMs,
+  });
 
   // Load shift settings + jadwal shift karyawan dari API
   useEffect(() => {
@@ -1279,6 +1342,20 @@ export function AttendancePage() {
               d.enable_gps_validation !== undefined
                 ? d.enable_gps_validation === "1"
                 : true,
+            gps_geofence_mode:
+              d.gps_geofence_mode === "tolerant" ? "tolerant" : "strict",
+            gps_max_accuracy_meters:
+              d.gps_max_accuracy_meters &&
+              Number.isFinite(Number(d.gps_max_accuracy_meters)) &&
+              Number(d.gps_max_accuracy_meters) >= 10
+                ? Number(d.gps_max_accuracy_meters)
+                : 100,
+            gps_max_age_seconds:
+              d.gps_max_age_seconds &&
+              Number.isFinite(Number(d.gps_max_age_seconds)) &&
+              Number(d.gps_max_age_seconds) >= 5
+                ? Number(d.gps_max_age_seconds)
+                : 30,
             early_checkout_grace_minutes:
               d.early_checkout_grace_minutes ?? "15",
             overtime_grace_minutes: d.overtime_grace_minutes ?? "15",
@@ -1425,6 +1502,7 @@ export function AttendancePage() {
         distance,
         userLocation?.accuracy ?? null,
         HOSP_RADIUS,
+        shiftSettings.gps_geofence_mode,
       )
     : "unavailable";
   const inGeofence = isDinasLuar || geofenceState === "inside";
@@ -1557,7 +1635,7 @@ export function AttendancePage() {
       const recentReadyLocation =
         userLocation &&
         isLocationReady &&
-        Date.now() - userLocation.timestamp <= GPS_MAX_LOCATION_AGE_MS - 1_000
+        Date.now() - userLocation.timestamp <= liveMaxLocationAgeMs - 1_000
           ? userLocation
           : null;
       const freshLocation =
@@ -1572,6 +1650,7 @@ export function AttendancePage() {
         freshDistance,
         freshLocation.accuracy,
         HOSP_RADIUS,
+        shiftSettings.gps_geofence_mode,
       );
 
       if (freshGeofenceState === "outside") {
@@ -1611,7 +1690,7 @@ export function AttendancePage() {
         const recentReadyLocation =
           userLocation &&
           isLocationReady &&
-          Date.now() - userLocation.timestamp <= GPS_MAX_LOCATION_AGE_MS - 1_000
+          Date.now() - userLocation.timestamp <= liveMaxLocationAgeMs - 1_000
             ? userLocation
             : null;
         attendanceLocation =
@@ -1626,6 +1705,7 @@ export function AttendancePage() {
           submitDistance,
           attendanceLocation.accuracy,
           HOSP_RADIUS,
+          shiftSettings.gps_geofence_mode,
         );
         if (submitGeofenceState === "outside") {
           throw new Error(
@@ -2364,6 +2444,7 @@ export function AttendancePage() {
         isLocationReady={isLocationReady}
         isStabilizing={isStabilizing}
         locationAgeMs={locationAgeMs}
+        maxAccuracyMeters={liveMaxAccuracyMeters}
         gpsErrorMsg={gpsErrorMsg}
         geofenceState={geofenceState}
         inGeofence={inGeofence}

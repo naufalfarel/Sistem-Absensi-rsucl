@@ -7,6 +7,7 @@ use App\Http\Requests\CheckOutRequest;
 use App\Http\Resources\AttendanceResource;
 use App\Models\Attendance;
 use App\Models\Employee;
+use App\Models\HolidayWorkAssignment;
 use App\Models\LeaveRequest;
 use App\Models\Notification;
 use App\Models\Schedule;
@@ -21,7 +22,9 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
@@ -1051,8 +1054,8 @@ class AttendanceController extends Controller
 
         // Kasus A: Filter bulanan spesifik (menghasilkan laporan lengkap)
         if ($request->has('month') && $request->has('year')) {
-            $month = (int) $request->query('month');
-            $year = (int) $request->query('year');
+            $month = max(1, min(12, (int) $request->query('month', now('Asia/Jakarta')->month)));
+            $year = max(2020, min(2100, (int) $request->query('year', now('Asia/Jakarta')->year)));
             $employeeId = ! $user->isAdmin() ? ($user->employee?->id) : null;
             \Illuminate\Support\Facades\Log::info("Monthly history filter applied. Month: {$month}, Year: {$year}, Employee ID: ".($employeeId ?? 'null'));
 
@@ -1562,7 +1565,20 @@ class AttendanceController extends Controller
      */
     public function adminAttendanceHistory(Request $request)
     {
-        $rows = $this->getHistoryRows($request);
+        ['rows' => $rows] = $this->buildHistoryAndScheduleStats($request, false);
+
+        // Filter by shift/schedule if provided
+        if ($request->filled('schedule_id')) {
+            $targetSchedId = (string) $request->query('schedule_id');
+            $rows = array_values(array_filter($rows, function ($row) use ($targetSchedId) {
+                return (string) ($row['schedule_id'] ?? '') === $targetSchedId;
+            }));
+        } elseif ($request->filled('shift_name')) {
+            $targetShiftName = (string) $request->query('shift_name');
+            $rows = array_values(array_filter($rows, function ($row) use ($targetShiftName) {
+                return strcasecmp((string) ($row['shift_name'] ?? ''), $targetShiftName) === 0;
+            }));
+        }
 
         // Filter by status if provided
         if ($request->filled('status')) {
@@ -1617,16 +1633,18 @@ class AttendanceController extends Controller
     public function adminStatusSummary(Request $request, AbsenceReconciliationService $absenceService)
     {
         $absenceService->reconcileOutstanding();
-        $targetDate = $request->query('date', today('Asia/Jakarta')->toDateString());
-        if (! $request->filled('date_from') && Carbon::parse($targetDate)->isToday()) {
+        $targetCarbon = $this->resolveTargetDate($request);
+        $targetDate = $targetCarbon->toDateString();
+        if (! $request->filled('date_from') && $targetCarbon->isToday()) {
             $absenceService->reconcileDate($targetDate);
         }
 
-        $rows = $this->getHistoryRows($request);
+        ['rows' => $rows, 'schedule_summary' => $scheduleSummary] = $this->buildHistoryAndScheduleStats($request, true);
 
         $hadir = 0;
         $telat = 0;
         $alpha = 0;
+        $belumHadir = 0;
         $cuti = 0;
         $tidakLengkap = 0;
 
@@ -1640,6 +1658,8 @@ class AttendanceController extends Controller
                 $telat++;
             } elseif ($status === 'alpha') {
                 $alpha++;
+            } elseif ($status === 'belum_hadir') {
+                $belumHadir++;
             } elseif (in_array($status, ['izin', 'sakit', 'cuti', 'cuti_khusus'])) {
                 $cuti++;
             }
@@ -1651,17 +1671,20 @@ class AttendanceController extends Controller
                 'hadir' => $hadir,
                 'terlambat' => $telat,
                 'alpha' => $alpha,
+                'belum_hadir' => $belumHadir,
                 'cuti' => $cuti,
                 'tidak_lengkap' => $tidakLengkap,
+                'schedule_summary' => $scheduleSummary,
             ],
         ]);
     }
 
     /**
-     * Helper to get attendance and leave period rows based on request filters.
-     * Before status filtering and pagination.
+     * Helper terpadu untuk menyusun baris riwayat absensi sekaligus ringkasan jadwal shift yang tersedia.
+     *
+     * @return array{rows: array<int, array<string, mixed>>, schedule_summary: array<string, mixed>}
      */
-    private function getHistoryRows(Request $request): array
+    private function buildHistoryAndScheduleStats(Request $request, bool $withScheduleStats = true): array
     {
         $user = $request->user();
         $dateFrom = $request->query('date_from');
@@ -1671,7 +1694,7 @@ class AttendanceController extends Controller
 
         // 1. Get active employees matching search and department filters
         $empQuery = Employee::where('status', 'active')
-            ->with(['user', 'department', 'position', 'schedules']);
+            ->with(['user', 'department', 'position', 'schedules.children']);
 
         // Scope to PJ Bagian department(s) if user is PJ Bagian and not Admin
         if ($user->isPjBagian() && ! $user->isAdmin()) {
@@ -1700,23 +1723,68 @@ class AttendanceController extends Controller
 
         $employees = $empQuery->get();
         $employeeIds = $employees->pluck('id')->toArray();
+        $schedulesById = Schedule::with('children')->get()->keyBy('id');
 
         $rows = [];
         $dayMap = [
             0 => 'Minggu', 1 => 'Senin', 2 => 'Selasa',
             3 => 'Rabu',   4 => 'Kamis', 5 => 'Jumat', 6 => 'Sabtu',
         ];
+        $nowRef = Carbon::now('Asia/Jakarta');
+
+        $shiftBuckets = [];
+        $recordShiftBucket = function (
+            ?object $shift,
+            int $empId,
+            string $category
+        ) use (&$shiftBuckets): void {
+            $schedId = $shift->id ?? ($shift->schedule_id ?? null);
+            $name = $shift->name ?? 'Reguler';
+            $key = $schedId ? 'id:'.$schedId : 'name:'.strtolower($name);
+            if (! isset($shiftBuckets[$key])) {
+                $shiftBuckets[$key] = [
+                    'key' => $key,
+                    'schedule_id' => $schedId ? (int) $schedId : null,
+                    'name' => $name,
+                    'start_time' => $shift->start_time ?? null,
+                    'end_time' => $shift->end_time ?? null,
+                    'shift_type' => $shift->shift_type ?? 'normal',
+                    'employee_ids' => [],
+                    'checked_in_ids' => [],
+                    'belum_hadir_ids' => [],
+                    'alpha_ids' => [],
+                    'cuti_ids' => [],
+                ];
+            }
+
+            $shiftBuckets[$key]['employee_ids'][$empId] = true;
+            if ($category === 'checked_in') {
+                $shiftBuckets[$key]['checked_in_ids'][$empId] = true;
+            } elseif ($category === 'belum_hadir') {
+                $shiftBuckets[$key]['belum_hadir_ids'][$empId] = true;
+            } elseif ($category === 'alpha') {
+                $shiftBuckets[$key]['alpha_ids'][$empId] = true;
+            } elseif ($category === 'cuti') {
+                $shiftBuckets[$key]['cuti_ids'][$empId] = true;
+            }
+        };
+
+        $terjadwalDaily = 0;
+        $cutiDaily = 0;
+        $liburOrUnscheduledDaily = 0;
+        $resolvedDailyDate = null;
 
         if (! $isRangeMode) {
             // Mode Harian (Single Date)
-            $targetDate = $request->query('date', today('Asia/Jakarta')->toDateString());
-            $carbonDate = Carbon::parse($targetDate);
+            $carbonDate = $this->resolveTargetDate($request);
+            $targetDate = $carbonDate->toDateString();
+            $resolvedDailyDate = $targetDate;
             $dayName = $dayMap[$carbonDate->dayOfWeek];
 
             // Fetch attendances for this single date (gabungkan row check_in & check_out jika terpisah)
-            $attList = Attendance::whereIn('employee_id', $employeeIds)
+            $attList = Attendance::whereIn('employee_id', $employeeIds ?: [0])
                 ->whereDate('date', $targetDate)
-                ->with(['holiday'])
+                ->with(['holiday', 'schedule'])
                 ->orderBy('id', 'asc')
                 ->get()
                 ->groupBy('employee_id');
@@ -1734,8 +1802,8 @@ class AttendanceController extends Controller
                         $merged->check_in = $checkInRow->check_in;
                         $merged->image_check_in = $checkInRow->image_check_in;
                         $merged->checkin_photo_url = $checkInRow->checkin_photo_url ?? $checkInRow->image_check_in;
-                        $merged->checkin_latitude = $checkInRow->checkin_latitude;
-                        $merged->checkin_longitude = $checkInRow->checkin_longitude;
+                        $merged->checkin_latitude = $checkInRow->checkin_latitude ?? $checkInRow->latitude;
+                        $merged->checkin_longitude = $checkInRow->checkin_longitude ?? $checkInRow->longitude;
                         $merged->checkin_distance_meters = $checkInRow->checkin_distance_meters;
                         $merged->checkin_location_note = $checkInRow->checkin_location_note;
                         $attendances->put($empId, $merged);
@@ -1758,9 +1826,20 @@ class AttendanceController extends Controller
                 }
             }
 
+            // Pre-fetch roster tanggal spesifik (work_date) untuk tanggal yang dipilih
+            $dateRosterMap = collect();
+            if (! empty($employeeIds) && Schema::hasColumn('employee_schedule', 'work_date')) {
+                $dateRosterMap = DB::table('employee_schedule')
+                    ->whereIn('employee_id', $employeeIds)
+                    ->whereDate('work_date', $targetDate)
+                    ->whereNotNull('work_date')
+                    ->get()
+                    ->groupBy('employee_id');
+            }
+
             // Fetch approved leaves overlapping this single date
             $leaves = LeaveRequest::where('status', 'approved')
-                ->whereIn('employee_id', $employeeIds)
+                ->whereIn('employee_id', $employeeIds ?: [0])
                 ->whereDate('start_date', '<=', $targetDate)
                 ->where(function ($q) use ($targetDate) {
                     $q->where(function ($q2) use ($targetDate) {
@@ -1776,68 +1855,99 @@ class AttendanceController extends Controller
                 ->keyBy('employee_id');
 
             $holiday = AttendanceRules::holidayOn($carbonDate);
+            $holidayAssignedSet = $holiday
+                ? HolidayWorkAssignment::where('holiday_id', $holiday->id)->pluck('employee_id')->flip()
+                : collect();
 
             // For Alpha/Belum Hadir calculation limits
-            $firstAttDate = Attendance::orderBy('date', 'asc')->value('date');
-            $systemStartDate = $firstAttDate ? Carbon::parse($firstAttDate)->startOfDay() : today('Asia/Jakarta');
+            $firstAttDate = Attendance::min('date');
+            $systemStartDate = $firstAttDate ? Carbon::parse($firstAttDate, 'Asia/Jakarta')->startOfDay() : today('Asia/Jakarta');
             $today = Carbon::today('Asia/Jakarta');
             $limitDate = $carbonDate->gt($today) ? $today : $carbonDate;
 
             foreach ($employees as $emp) {
-                $matchingShift = $emp->schedules->first(function ($s) use ($dayName) {
-                    return $s->pivot->day_of_week === $dayName;
-                });
+                $dailySched = $this->resolveDailyScheduleForHistory(
+                    $emp,
+                    $carbonDate,
+                    $dayName,
+                    $dateRosterMap,
+                    $schedulesById
+                );
+                $matchingShift = $dailySched['primary_shift'];
+                $hasShift = $dailySched['has_working_shift'];
 
-                $hasShift = ! empty($matchingShift);
+                if ($holiday && ! $holidayAssignedSet->has($emp->id) && ! $attendances->has($emp->id)) {
+                    $hasShift = false;
+                }
 
                 if ($attendances->has($emp->id)) {
                     $att = $attendances->get($emp->id);
-                    $rows[] = $this->formatRowFromAttendance($att, $emp, $matchingShift);
+                    $effectiveShift = ($att->relationLoaded('schedule') && $att->schedule)
+                        ? $att->schedule
+                        : $matchingShift;
+                    $formattedRow = $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef);
+                    $rows[] = $formattedRow;
+
+                    $terjadwalDaily++;
+                    if ($withScheduleStats) {
+                        $rowStat = $formattedRow['display_status'] ?? $formattedRow['status'];
+                        $cat = in_array($rowStat, ['izin', 'sakit', 'cuti', 'cuti_khusus'], true)
+                            ? 'cuti'
+                            : ($rowStat === 'alpha' ? 'alpha' : 'checked_in');
+                        if ($cat === 'cuti') {
+                            $cutiDaily++;
+                        }
+                        $recordShiftBucket($effectiveShift, $emp->id, $cat);
+                    }
                 } elseif ($leaves->has($emp->id)) {
                     $leave = $leaves->get($emp->id);
                     $rows[] = $this->formatRowFromLeave($leave, $emp, $targetDate, $matchingShift, 'daily');
-                } else {
-                    $isOffShift = false;
-                    if ($matchingShift) {
-                        $uName = strtoupper($matchingShift->name);
-                        if (str_contains($uName, 'LIBUR') || str_contains($uName, 'LJ') || str_contains($uName, 'OFF')) {
-                            $isOffShift = true;
-                        }
-                    }
 
-                    if (! $hasShift || $isOffShift) {
+                    if ($hasShift) {
+                        $terjadwalDaily++;
+                        $cutiDaily++;
+                        if ($withScheduleStats) {
+                            $recordShiftBucket($matchingShift, $emp->id, 'cuti');
+                        }
+                    } else {
+                        $liburOrUnscheduledDaily++;
+                    }
+                } else {
+                    if (! $hasShift) {
+                        $liburOrUnscheduledDaily++;
                         continue;
                     }
 
-                    if ($holiday) {
-                        $isAssigned = AttendanceRules::isAssignedToWorkOnHoliday($emp, $holiday);
-                        if (! $isAssigned) {
-                            continue;
-                        }
-                    }
+                    $terjadwalDaily++;
 
                     if ($carbonDate->lte($limitDate) && $carbonDate->gte($systemStartDate)) {
                         $status = 'alpha';
                         $note = 'Tidak Hadir Tanpa Keterangan'.($holiday ? ' (Mangkir Penugasan)' : '');
 
                         if ($carbonDate->isToday() && $matchingShift && ! empty($matchingShift->start_time) && ! empty($matchingShift->end_time)) {
-                            $now = Carbon::now('Asia/Jakarta');
-                            $shiftStart = $matchingShift->start_time;
-                            $resolvedCloseTime = $matchingShift->checkin_window_end_time;
-                            if (empty($resolvedCloseTime)) {
-                                $startCarbon = Carbon::parse($matchingShift->start_time);
-                                $endCarbon = Carbon::parse($matchingShift->end_time);
-                                if ($endCarbon->lt($startCarbon)) {
+                            $shiftStart = AttendanceRules::normalizeTimeString($matchingShift->start_time, '08:30:00');
+                            $shiftEnd = AttendanceRules::normalizeTimeString($matchingShift->end_time, '17:00:00');
+                            $shiftStartCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($shiftStart);
+
+                            $resolvedCloseTime = ! empty($matchingShift->checkin_window_end_time)
+                                ? AttendanceRules::normalizeTimeString($matchingShift->checkin_window_end_time, '')
+                                : '';
+                            if ($resolvedCloseTime === '') {
+                                $startCarbon = Carbon::parse($targetDate.' '.$shiftStart, 'Asia/Jakarta');
+                                $endCarbon = Carbon::parse($targetDate.' '.$shiftEnd, 'Asia/Jakarta');
+                                if ($endCarbon->lte($startCarbon)) {
                                     $endCarbon->addDay();
                                 }
-                                $duration = $startCarbon->diffInMinutes($endCarbon);
-                                $half = (int) ($duration / 2);
-                                $resolvedCloseTime = $startCarbon->copy()->addMinutes($half)->format('H:i:s');
+                                $half = (int) ($startCarbon->diffInMinutes($endCarbon) / 2);
+                                $closeLimitCarbon = $startCarbon->copy()->addMinutes($half);
+                            } else {
+                                $closeLimitCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($resolvedCloseTime);
+                                if ($closeLimitCarbon->lte($shiftStartCarbon)) {
+                                    $closeLimitCarbon->addDay();
+                                }
                             }
-                            $shiftStartCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($shiftStart);
-                            $closeLimitCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($resolvedCloseTime);
 
-                            if ($now->lte($closeLimitCarbon)) {
+                            if ($nowRef->lte($closeLimitCarbon)) {
                                 $status = 'belum_hadir';
                                 $note = 'Belum Absen Masuk';
                             }
@@ -1847,20 +1957,28 @@ class AttendanceController extends Controller
                         }
 
                         $rows[] = $this->formatRowForAbsent($emp, $targetDate, $status, $note, $matchingShift);
+
+                        if ($withScheduleStats) {
+                            $recordShiftBucket(
+                                $matchingShift,
+                                $emp->id,
+                                $status === 'belum_hadir' ? 'belum_hadir' : 'alpha'
+                            );
+                        }
+                    } elseif ($withScheduleStats) {
+                        $recordShiftBucket($matchingShift, $emp->id, 'belum_hadir');
                     }
                 }
             }
         } else {
             // Mode Rentang Tanggal
-            // Fetch attendances in range
-            $attendances = Attendance::whereIn('employee_id', $employeeIds)
+            $attendances = Attendance::whereIn('employee_id', $employeeIds ?: [0])
                 ->whereBetween('date', [$dateFrom, $dateTo])
-                ->with(['holiday'])
+                ->with(['holiday', 'schedule'])
                 ->get();
 
-            // Fetch approved leaves overlapping range
             $leaves = LeaveRequest::where('status', 'approved')
-                ->whereIn('employee_id', $employeeIds)
+                ->whereIn('employee_id', $employeeIds ?: [0])
                 ->whereDate('start_date', '<=', $dateTo)
                 ->where(function ($q) use ($dateFrom) {
                     $q->where(function ($q2) use ($dateFrom) {
@@ -1874,18 +1992,33 @@ class AttendanceController extends Controller
                 ->with(['specialLeaveCategory'])
                 ->get();
 
+            $scheduledEmpIdsRange = [];
+
             foreach ($attendances as $att) {
                 $emp = $employees->firstWhere('id', $att->employee_id);
                 if (! $emp) {
                     continue;
                 }
 
-                $dayName = $dayMap[$att->date->dayOfWeek];
-                $matchingShift = $emp->schedules->first(function ($s) use ($dayName) {
-                    return $s->pivot->day_of_week === $dayName;
-                });
+                $dayName = $att->date ? ($dayMap[$att->date->dayOfWeek] ?? null) : null;
+                $weeklyShift = $dayName
+                    ? $emp->schedules->first(function ($s) use ($dayName) {
+                        return $s->pivot->day_of_week === $dayName && empty($s->pivot->work_date);
+                    })
+                    : null;
+                $effectiveShift = ($att->relationLoaded('schedule') && $att->schedule)
+                    ? $att->schedule
+                    : $weeklyShift;
 
-                $rows[] = $this->formatRowFromAttendance($att, $emp, $matchingShift);
+                $formattedRow = $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef);
+                $rows[] = $formattedRow;
+                $scheduledEmpIdsRange[$emp->id] = true;
+
+                if ($withScheduleStats) {
+                    $rowStat = $formattedRow['display_status'] ?? $formattedRow['status'];
+                    $cat = $rowStat === 'alpha' ? 'alpha' : 'checked_in';
+                    $recordShiftBucket($effectiveShift, $emp->id, $cat);
+                }
             }
 
             foreach ($leaves as $leave) {
@@ -1894,18 +2027,24 @@ class AttendanceController extends Controller
                     continue;
                 }
 
-                $startDateCarbon = Carbon::parse($leave->start_date);
+                $startDateCarbon = Carbon::parse($leave->start_date, 'Asia/Jakarta');
                 $dayName = $dayMap[$startDateCarbon->dayOfWeek];
                 $matchingShift = $emp->schedules->first(function ($s) use ($dayName) {
-                    return $s->pivot->day_of_week === $dayName;
+                    return $s->pivot->day_of_week === $dayName && empty($s->pivot->work_date);
                 });
 
-                // Row type: leave_period
                 $rows[] = $this->formatRowFromLeave($leave, $emp, $leave->start_date, $matchingShift, 'leave_period');
+                $scheduledEmpIdsRange[$emp->id] = true;
+
+                if ($withScheduleStats && $matchingShift) {
+                    $recordShiftBucket($matchingShift, $emp->id, 'cuti');
+                }
             }
+
+            $terjadwalDaily = count($scheduledEmpIdsRange);
         }
 
-        // Sort: date DESC, name A-Z
+        // Sort rows: date DESC, name A-Z
         usort($rows, function ($a, $b) {
             $dateA = (string) (($a['row_type'] === 'leave_period' ? $a['start_date'] : $a['date']) ?? '');
             $dateB = (string) (($b['row_type'] === 'leave_period' ? $b['start_date'] : $b['date']) ?? '');
@@ -1918,12 +2057,162 @@ class AttendanceController extends Controller
             return strcmp((string) ($a['employee']['name'] ?? ''), (string) ($b['employee']['name'] ?? ''));
         });
 
-        return $rows;
+        $scheduleItems = [];
+        if ($withScheduleStats) {
+            foreach ($shiftBuckets as $bucket) {
+                $scheduledCount = count($bucket['employee_ids']);
+                $cutiCount = count($bucket['cuti_ids']);
+                $scheduleItems[] = [
+                    'key' => $bucket['key'],
+                    'schedule_id' => $bucket['schedule_id'],
+                    'name' => $bucket['name'],
+                    'start_time' => $bucket['start_time'],
+                    'end_time' => $bucket['end_time'],
+                    'shift_type' => $bucket['shift_type'],
+                    'scheduled_employees' => $scheduledCount,
+                    'bisa_absen' => max(0, $scheduledCount - $cutiCount),
+                    'checked_in' => count($bucket['checked_in_ids']),
+                    'belum_hadir' => count($bucket['belum_hadir_ids']),
+                    'alpha' => count($bucket['alpha_ids']),
+                    'cuti' => $cutiCount,
+                ];
+            }
+
+            usort($scheduleItems, function ($a, $b) {
+                $empDiff = $b['scheduled_employees'] <=> $a['scheduled_employees'];
+                if ($empDiff !== 0) {
+                    return $empDiff;
+                }
+
+                return strcmp((string) ($a['start_time'] ?? '99:99'), (string) ($b['start_time'] ?? '99:99'));
+            });
+        }
+
+        $scheduleSummary = [
+            'mode' => $isRangeMode ? 'range' : 'daily',
+            'date' => $isRangeMode ? null : $resolvedDailyDate,
+            'date_from' => $isRangeMode ? $dateFrom : null,
+            'date_to' => $isRangeMode ? $dateTo : null,
+            'total_pegawai_aktif' => $employees->count(),
+            'terjadwal' => $terjadwalDaily,
+            'bisa_absen' => $isRangeMode ? $terjadwalDaily : max(0, $terjadwalDaily - $cutiDaily),
+            'libur_atau_tanpa_jadwal' => $isRangeMode ? max(0, $employees->count() - $terjadwalDaily) : $liburOrUnscheduledDaily,
+            'schedule_count' => count($scheduleItems),
+            'schedules' => $scheduleItems,
+        ];
+
+        return [
+            'rows' => $rows,
+            'schedule_summary' => $scheduleSummary,
+        ];
     }
 
-    private function formatRowFromAttendance($att, $emp, $matchingShift)
+    /**
+     * Mem-parsing parameter query ?date= menjadi Carbon Asia/Jakarta yang aman (fallback hari ini).
+     */
+    private function resolveTargetDate(Request $request): Carbon
     {
-        $isIncomplete = AttendanceRules::isAttendanceIncomplete($att, $emp);
+        $rawDate = $request->filled('date') ? trim((string) $request->query('date')) : '';
+        if ($rawDate !== '') {
+            try {
+                return Carbon::parse($rawDate, 'Asia/Jakarta')->startOfDay();
+            } catch (\Throwable) {
+                // Fallback ke hari ini bila format tanggal query tidak valid.
+            }
+        }
+
+        return today('Asia/Jakarta')->startOfDay();
+    }
+
+    /**
+     * Menentukan jadwal aktif pegawai pada satu tanggal (Roster work_date -> Mingguan day_of_week -> Sub-shift anak).
+     *
+     * @return array{has_working_shift: bool, primary_shift: ?Schedule}
+     */
+    private function resolveDailyScheduleForHistory(
+        Employee $emp,
+        Carbon $carbonDate,
+        string $dayName,
+        \Illuminate\Support\Collection $dateRosterMap,
+        \Illuminate\Support\Collection $schedulesById
+    ): array {
+        $isOffName = static function (?string $name): bool {
+            $uName = strtoupper((string) $name);
+
+            return $uName !== ''
+                && (str_contains($uName, 'LIBUR') || str_contains($uName, 'LJ') || str_contains($uName, 'OFF'));
+        };
+
+        $expandCandidate = static function (?Schedule $sched) use ($carbonDate, $emp, $isOffName): array {
+            if (! $sched || $isOffName($sched->name)) {
+                return [];
+            }
+
+            if ($sched->parent_id === null && $sched->relationLoaded('children') && $sched->children->isNotEmpty()) {
+                $children = AttendanceRules::selectChildrenForDate(
+                    $sched->children,
+                    $carbonDate,
+                    $emp,
+                    (string) ($sched->name ?? '')
+                );
+
+                return array_values(array_filter($children, fn ($c) => ! $isOffName($c->name)));
+            }
+
+            return [$sched];
+        };
+
+        // Prioritas 1: Roster tanggal spesifik (work_date)
+        $dateRows = $dateRosterMap->get($emp->id);
+        if ($dateRows && $dateRows->isNotEmpty()) {
+            $expanded = [];
+            foreach ($dateRows as $rRow) {
+                if (empty($rRow->schedule_id)) {
+                    continue;
+                }
+                $schedModel = $schedulesById->get($rRow->schedule_id);
+                foreach ($expandCandidate($schedModel) as $leaf) {
+                    $expanded[] = $leaf;
+                }
+            }
+
+            return [
+                'has_working_shift' => $expanded !== [],
+                'primary_shift' => $expanded[0] ?? null,
+            ];
+        }
+
+        // Prioritas 2: Jadwal mingguan (day_of_week)
+        $weeklyRows = $emp->schedules->filter(function ($s) use ($dayName) {
+            return isset($s->pivot)
+                && $s->pivot->day_of_week === $dayName
+                && empty($s->pivot->work_date);
+        });
+
+        if ($weeklyRows->isNotEmpty()) {
+            $expanded = [];
+            foreach ($weeklyRows as $wRow) {
+                $schedModel = $schedulesById->get($wRow->id) ?? $wRow;
+                foreach ($expandCandidate($schedModel) as $leaf) {
+                    $expanded[] = $leaf;
+                }
+            }
+
+            return [
+                'has_working_shift' => $expanded !== [],
+                'primary_shift' => $expanded[0] ?? null,
+            ];
+        }
+
+        return [
+            'has_working_shift' => false,
+            'primary_shift' => null,
+        ];
+    }
+
+    private function formatRowFromAttendance($att, $emp, $matchingShift, ?Carbon $referenceTime = null)
+    {
+        $isIncomplete = AttendanceRules::isAttendanceIncomplete($att, $emp, $referenceTime, $matchingShift);
         $displayStatus = $isIncomplete ? 'tidak_lengkap' : $att->status;
 
         return [
@@ -1952,8 +2241,12 @@ class AttendanceController extends Controller
             'checkout_longitude' => $att->checkout_longitude,
             'checkin_distance_meters' => $att->checkin_distance_meters,
             'checkout_distance_meters' => $att->checkout_distance_meters,
+            'schedule_id' => $matchingShift?->id ?? $att->schedule_id,
             'shift_name' => $matchingShift ? $matchingShift->name : 'Reguler',
             'shift_type' => $matchingShift ? ($matchingShift->shift_type ?? 'normal') : 'normal',
+            'shift_start_time' => $matchingShift?->start_time,
+            'shift_end_time' => $matchingShift?->end_time,
+            'is_dinas_luar' => (bool) $att->is_dinas_luar,
             'is_holiday_work' => (bool) $att->is_holiday_work,
             'holiday' => $att->relationLoaded('holiday') && $att->holiday ? $att->holiday->name : ($att->holiday ? $att->holiday->name : null),
             'row_type' => 'daily',
@@ -1998,8 +2291,11 @@ class AttendanceController extends Controller
             'checkout_longitude' => null,
             'checkin_distance_meters' => null,
             'checkout_distance_meters' => null,
+            'schedule_id' => $matchingShift?->id,
             'shift_name' => $matchingShift ? $matchingShift->name : 'Reguler',
             'shift_type' => $matchingShift ? ($matchingShift->shift_type ?? 'normal') : 'normal',
+            'shift_start_time' => $matchingShift?->start_time,
+            'shift_end_time' => $matchingShift?->end_time,
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => $rowType,
@@ -2041,8 +2337,11 @@ class AttendanceController extends Controller
             'checkout_longitude' => null,
             'checkin_distance_meters' => null,
             'checkout_distance_meters' => null,
+            'schedule_id' => $matchingShift?->id,
             'shift_name' => $matchingShift ? $matchingShift->name : 'Reguler',
             'shift_type' => $matchingShift ? ($matchingShift->shift_type ?? 'normal') : 'normal',
+            'shift_start_time' => $matchingShift?->start_time,
+            'shift_end_time' => $matchingShift?->end_time,
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => 'daily',
@@ -2263,5 +2562,112 @@ class AttendanceController extends Controller
             'message' => 'Lembur ditolak.',
             'data' => new AttendanceResource($record->fresh(['employee.user', 'employee.department'])),
         ]);
+    }
+
+    /**
+     * GET /api/attendance/location-name?lat=...&lng=...
+     *
+     * Mengonversi koordinat GPS menjadi nama wilayah (reverse geocoding) via OpenStreetMap Nominatim
+     * dengan cache 30 hari per grid ~11 meter agar cepat dan tidak membebani API eksternal.
+     */
+    public function reverseGeocode(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'lat' => 'required|numeric|between:-90,90',
+            'lng' => 'required|numeric|between:-180,180',
+        ]);
+
+        $lat = (float) $validated['lat'];
+        $lng = (float) $validated['lng'];
+        $cacheKey = sprintf('attendance:reverse_geo:%.4f:%.4f', $lat, $lng);
+
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached) && ! empty($cached['area_name'])) {
+            return response()->json([
+                'success' => true,
+                'data' => $cached,
+            ]);
+        }
+
+        try {
+            $response = Http::withHeaders([
+                'User-Agent' => 'SistemAbsensiRSUCL/1.0 (+https://www.absensirsucl.com)',
+                'Accept' => 'application/json',
+            ])->timeout(5)->get('https://nominatim.openstreetmap.org/reverse', [
+                'format' => 'jsonv2',
+                'lat' => $lat,
+                'lon' => $lng,
+                'zoom' => 18,
+                'addressdetails' => 1,
+                'accept-language' => 'id',
+            ]);
+
+            if (! $response->successful()) {
+                return response()->json(['success' => true, 'data' => null]);
+            }
+
+            $formatted = $this->formatNominatimLocation((array) $response->json());
+            if ($formatted === null) {
+                return response()->json(['success' => true, 'data' => null]);
+            }
+
+            Cache::put($cacheKey, $formatted, now()->addDays(30));
+
+            return response()->json([
+                'success' => true,
+                'data' => $formatted,
+            ]);
+        } catch (\Throwable) {
+            return response()->json(['success' => true, 'data' => null]);
+        }
+    }
+
+    /**
+     * Merangkum struktur alamat OpenStreetMap Nominatim menjadi nama wilayah yang ringkas.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, ?string>|null
+     */
+    private function formatNominatimLocation(array $payload): ?array
+    {
+        $addr = is_array($payload['address'] ?? null) ? $payload['address'] : [];
+
+        $road = $this->firstNonEmptyString($addr, ['road', 'pedestrian', 'footway', 'amenity', 'building']);
+        $village = $this->firstNonEmptyString($addr, ['village', 'suburb', 'neighbourhood', 'quarter']);
+        $district = $this->firstNonEmptyString($addr, ['subdistrict', 'city_district', 'district', 'municipality']);
+        $city = $this->firstNonEmptyString($addr, ['city', 'town', 'regency', 'county', 'state_district']);
+
+        $parts = array_values(array_unique(array_filter([$road, $village, $district, $city])));
+        $fullAddress = is_string($payload['display_name'] ?? null) ? trim($payload['display_name']) : null;
+        $areaName = $parts !== [] ? implode(', ', $parts) : ($fullAddress ?: null);
+
+        if ($areaName === null || $areaName === '') {
+            return null;
+        }
+
+        return [
+            'area_name' => $areaName,
+            'full_address' => $fullAddress ?: $areaName,
+            'road' => $road,
+            'village' => $village,
+            'district' => $district,
+            'city' => $city,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $source
+     * @param  array<int, string>  $keys
+     */
+    private function firstNonEmptyString(array $source, array $keys): ?string
+    {
+        foreach ($keys as $key) {
+            $value = $source[$key] ?? null;
+            if (is_string($value) && trim($value) !== '') {
+                return trim($value);
+            }
+        }
+
+        return null;
     }
 }

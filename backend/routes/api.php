@@ -160,6 +160,7 @@ Route::middleware('auth:sanctum')->group(function () {
         // ── Riwayat & Monitoring Kehadiran (Admin & PJ Bagian)
         Route::get('/attendance', [AttendanceController::class, 'adminAttendanceHistory']);
         Route::get('/attendance/status-summary', [AttendanceController::class, 'adminStatusSummary']);
+        Route::get('/attendance/location-name', [AttendanceController::class, 'reverseGeocode']);
     });
 
     // ── RUTE KHUSUS ADMINISTRATOR (Hanya untuk User dengan Role 'admin') ──────

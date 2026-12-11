@@ -566,7 +566,8 @@ export function ReportsTab() {
       }
     } catch (err) {
       console.error(err);
-      alert("Terjadi kesalahan saat mengekspor Excel.");
+      const detail = err instanceof Error && err.message ? `\n(${err.message})` : "";
+      alert(`Terjadi kesalahan saat mengekspor Excel.${detail}`);
     } finally {
       setExporting(false);
     }
@@ -1207,7 +1208,7 @@ export function ReportsTab() {
               <td style="padding: 8px; text-align: center; border-right: 1px solid #E5E7EB; font-family: monospace;">${escapeHtml(r.check_out ?? "--")}</td>
               <td style="padding: 8px; text-align: center; border-right: 1px solid #E5E7EB;">${r.duration_min ? `${Math.floor(r.duration_min / 60)}j ${r.duration_min % 60}m` : "--"}</td>
               <td style="padding: 8px; text-align: center; border-right: 1px solid #E5E7EB;">${otStr}</td>
-              <td style="padding: 8px; text-align: center; font-weight: bold; color: #1F2937;">${escapeHtml(r.status.toUpperCase())}</td>
+              <td style="padding: 8px; text-align: center; font-weight: bold; color: #1F2937;">${escapeHtml((r.status ?? "").toUpperCase())}</td>
             </tr>
           `
             );
@@ -1394,7 +1395,8 @@ export function ReportsTab() {
       printWindow.document.close();
     } catch (err) {
       console.error(err);
-      alert("Terjadi kesalahan saat mencetak PDF.");
+      const detail = err instanceof Error && err.message ? `\n(${err.message})` : "";
+      alert(`Terjadi kesalahan saat mencetak PDF.${detail}`);
       printWindow.close();
     } finally {
       setExporting(false);

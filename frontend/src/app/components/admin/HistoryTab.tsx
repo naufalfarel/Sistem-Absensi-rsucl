@@ -7,14 +7,18 @@ import {
   X,
   Filter,
   Clock,
+  Users,
 } from "lucide-react";
 import {
   attendanceApi,
   departmentApi,
   AttendanceRecord,
   DepartmentModel,
+  ScheduleAvailabilityItem,
+  ScheduleAvailabilitySummary,
 } from "../../../services/api";
 import { MonthYearDeptFilter } from "../ui/MonthYearDeptFilter";
+import { AttendanceLocationMap } from "../ui/AttendanceLocationMap";
 
 const statusConfig: Record<
   string,
@@ -86,9 +90,14 @@ export function HistoryTab() {
     hadir: 0,
     terlambat: 0,
     alpha: 0,
+    belum_hadir: 0,
     cuti: 0,
     tidak_lengkap: 0,
   });
+  const [scheduleSummary, setScheduleSummary] =
+    useState<ScheduleAvailabilitySummary | null>(null);
+  const [selectedShift, setSelectedShift] =
+    useState<ScheduleAvailabilityItem | null>(null);
 
   // Load departments on mount
   useEffect(() => {
@@ -117,43 +126,59 @@ export function HistoryTab() {
     };
   }, [searchVal]);
 
+  // Reset selected shift when date scope or department changes
+  useEffect(() => {
+    setSelectedShift(null);
+  }, [viewMode, date, dateFrom, dateTo, departmentId]);
+
   // Reset page when other filters change
   useEffect(() => {
     setPage(1);
-  }, [viewMode, date, dateFrom, dateTo, departmentId, statusFilter]);
+  }, [viewMode, date, dateFrom, dateTo, departmentId, statusFilter, selectedShift]);
 
   // Fetch data
   const loadData = async () => {
     setLoading(true);
     try {
-      const params = {
+      const baseParams = {
         search: search || undefined,
         department_id: departmentId || undefined,
-        status: statusFilter.length > 0 ? statusFilter : undefined,
-        page,
-        per_page: 20,
       } as any;
 
       if (viewMode === "daily") {
-        params.date = date;
+        baseParams.date = date;
       } else {
-        params.date_from = dateFrom;
-        params.date_to = dateTo;
+        baseParams.date_from = dateFrom;
+        baseParams.date_to = dateTo;
       }
 
+      const historyParams = {
+        ...baseParams,
+        status: statusFilter.length > 0 ? statusFilter : undefined,
+        page,
+        per_page: 20,
+        ...(selectedShift
+          ? selectedShift.schedule_id !== null
+            ? { schedule_id: selectedShift.schedule_id }
+            : { shift_name: selectedShift.name }
+          : {}),
+      };
+
       const [summaryRes, recordsRes] = await Promise.all([
-        attendanceApi.statusSummary({
-          search: params.search,
-          department_id: params.department_id,
-          date: params.date,
-          date_from: params.date_from,
-          date_to: params.date_to,
-        }),
-        attendanceApi.historyAdmin(params),
+        attendanceApi.statusSummary(baseParams),
+        attendanceApi.historyAdmin(historyParams),
       ]);
 
       if (summaryRes.success) {
-        setSummary(summaryRes.data);
+        setSummary({
+          hadir: summaryRes.data.hadir,
+          terlambat: summaryRes.data.terlambat,
+          alpha: summaryRes.data.alpha,
+          belum_hadir: summaryRes.data.belum_hadir ?? 0,
+          cuti: summaryRes.data.cuti,
+          tidak_lengkap: summaryRes.data.tidak_lengkap,
+        });
+        setScheduleSummary(summaryRes.data.schedule_summary ?? null);
       }
       if (recordsRes.success) {
         setRecords(recordsRes.data);
@@ -179,6 +204,7 @@ export function HistoryTab() {
     search,
     departmentId,
     statusFilter,
+    selectedShift,
     page,
   ]);
 
@@ -247,9 +273,12 @@ export function HistoryTab() {
         nextFilter = ["tidak_lengkap"];
         break;
       case 3:
-        nextFilter = ["alpha", "belum_hadir"];
+        nextFilter = ["belum_hadir"];
         break;
       case 4:
+        nextFilter = ["alpha"];
+        break;
+      case 5:
         nextFilter = ["izin", "sakit", "cuti", "cuti_khusus"];
         break;
     }
@@ -275,11 +304,11 @@ export function HistoryTab() {
         );
       case 3:
         return (
-          statusFilter.includes("alpha") &&
-          statusFilter.includes("belum_hadir") &&
-          statusFilter.length === 2
+          statusFilter.includes("belum_hadir") && statusFilter.length === 1
         );
       case 4:
+        return statusFilter.includes("alpha") && statusFilter.length === 1;
+      case 5:
         return (
           statusFilter.includes("cuti") &&
           statusFilter.includes("izin") &&
@@ -336,14 +365,19 @@ export function HistoryTab() {
       />
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
           { label: "Total Hadir", value: summary.hadir, color: "#16A34A" },
           { label: "Terlambat", value: summary.terlambat, color: "#D97706" },
           {
             label: "Tidak Lengkap",
-            value: (summary as any).tidak_lengkap || 0,
+            value: summary.tidak_lengkap || 0,
             color: "#4B5563",
+          },
+          {
+            label: "Belum Hadir",
+            value: summary.belum_hadir || 0,
+            color: "#2563EB",
           },
           { label: "Alpha", value: summary.alpha, color: "#DC2626" },
           { label: "Cuti/Izin/Sakit", value: summary.cuti, color: "#7C3AED" },
@@ -366,6 +400,137 @@ export function HistoryTab() {
           );
         })}
       </div>
+
+      {/* Jadwal Tersedia & Kapasitas Absensi */}
+      {scheduleSummary && (
+        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-green-50 text-[#16A34A] flex items-center justify-center flex-shrink-0">
+                <Users size={15} />
+              </div>
+              <div>
+                <h3 className="text-[13px] font-bold text-gray-900">
+                  {scheduleSummary.mode === "daily"
+                    ? `Jadwal Tersedia (${formatDate(scheduleSummary.date || date)})`
+                    : "Ringkasan Jadwal Shift (Rentang Tanggal)"}
+                </h3>
+                <p className="text-[11px] text-gray-400">
+                  {scheduleSummary.mode === "daily"
+                    ? `${scheduleSummary.schedule_count} jadwal aktif · ${scheduleSummary.terjadwal} orang terjadwal (${scheduleSummary.bisa_absen} siap absen) dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`
+                    : `${scheduleSummary.schedule_count} jadwal shift aktif · ${scheduleSummary.terjadwal} pegawai memiliki riwayat absen/izin dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+              <span className="px-2.5 py-1 rounded-full bg-green-50 text-[#15803D] border border-green-100">
+                {scheduleSummary.schedule_count} Jadwal
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">
+                {scheduleSummary.bisa_absen}{" "}
+                {scheduleSummary.mode === "daily" ? "Bisa Absen" : "Pegawai"}
+              </span>
+              {scheduleSummary.mode === "daily" &&
+                scheduleSummary.libur_atau_tanpa_jadwal > 0 && (
+                  <span className="px-2.5 py-1 rounded-full bg-gray-50 text-gray-600 border border-gray-200">
+                    {scheduleSummary.libur_atau_tanpa_jadwal} Libur / Tanpa Jadwal
+                  </span>
+                )}
+              {selectedShift && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedShift(null)}
+                  className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer flex items-center gap-1"
+                >
+                  <X size={11} /> Reset Filter Shift
+                </button>
+              )}
+            </div>
+          </div>
+
+          {scheduleSummary.schedules.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {scheduleSummary.schedules.map((sched) => {
+                const isSelected = selectedShift?.key === sched.key;
+                const timeRange =
+                  sched.start_time && sched.end_time
+                    ? `${sched.start_time.substring(0, 5)} – ${sched.end_time.substring(0, 5)}`
+                    : "Jam fleksibel";
+
+                return (
+                  <button
+                    key={sched.key}
+                    type="button"
+                    onClick={() =>
+                      setSelectedShift(isSelected ? null : sched)
+                    }
+                    className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                      isSelected
+                        ? "bg-green-50 border-[#16A34A] ring-2 ring-[#16A34A]/15 shadow-xs"
+                        : "bg-gray-50/70 border-gray-100 hover:bg-gray-100/70"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[12.5px] font-bold text-gray-900 truncate">
+                          {sched.name}
+                        </p>
+                        <p className="text-[10.5px] text-gray-500 font-mono flex items-center gap-1 mt-0.5">
+                          <Clock size={10} className="text-gray-400" />
+                          {timeRange}
+                          {sched.shift_type === "dinas_luar" && (
+                            <span className="ml-1 font-sans text-[9.5px] font-bold text-purple-700 bg-purple-100 px-1.5 py-0.2 rounded">
+                              Dinas Luar
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="text-right flex-shrink-0">
+                        <span className="text-[14px] font-extrabold text-[#16A34A]">
+                          {sched.scheduled_employees}
+                        </span>
+                        <span className="text-[10px] text-gray-500 block leading-none">
+                          {scheduleSummary.mode === "daily"
+                            ? "orang"
+                            : "pegawai"}
+                        </span>
+                      </div>
+                    </div>
+
+                    {scheduleSummary.mode === "daily" && (
+                      <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-gray-200/60 text-[10px] font-semibold">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100/70 text-emerald-800">
+                          Absen: {sched.checked_in}
+                        </span>
+                        {sched.belum_hadir > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-100/80 text-blue-800">
+                            Belum: {sched.belum_hadir}
+                          </span>
+                        )}
+                        {sched.cuti > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-purple-100/80 text-purple-800">
+                            Cuti/Izin: {sched.cuti}
+                          </span>
+                        )}
+                        {sched.alpha > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-100/80 text-red-700">
+                            Alpha: {sched.alpha}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="text-center py-3 px-4 rounded-xl bg-gray-50 border border-dashed border-gray-200 text-[11.5px] text-gray-400">
+              Tidak ada jadwal shift aktif yang ditugaskan untuk tanggal dan filter yang dipilih.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Date Toggle and Picker */}
       <div className="flex flex-wrap gap-3 items-center justify-between">
@@ -434,7 +599,9 @@ export function HistoryTab() {
             <option value="hadir">Hadir</option>
             <option value="telat">Terlambat</option>
             <option value="tidak_lengkap">Tidak Lengkap</option>
-            <option value="alpha,belum_hadir">Alpha / Belum Hadir</option>
+            <option value="belum_hadir">Belum Hadir</option>
+            <option value="alpha">Alpha</option>
+            <option value="alpha,belum_hadir">Alpha & Belum Hadir</option>
             <option value="izin,sakit,cuti,cuti_khusus">
               Cuti / Izin / Sakit
             </option>
@@ -745,14 +912,21 @@ export function HistoryTab() {
         </div>
       </div>
 
-      {/* Detail modal with selfie */}
+      {/* Detail modal with selfie & GPS location map */}
       {selected && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center px-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center px-4 py-4">
           <div
             className="absolute inset-0 bg-black/30 backdrop-blur-sm"
             onClick={() => setSelected(null)}
           />
-          <div className="relative bg-white rounded-2xl p-6 shadow-2xl w-full max-w-sm">
+          <div className="relative bg-white rounded-2xl p-6 shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
+            <button
+              onClick={() => setSelected(null)}
+              aria-label="Tutup detail absensi"
+              className="absolute top-4 right-4 w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 flex items-center justify-center text-gray-500 transition-colors"
+            >
+              <X size={15} />
+            </button>
             <div className="flex items-center gap-3 mb-5">
               <div
                 onClick={() => {
@@ -871,6 +1045,11 @@ export function HistoryTab() {
                   </span>
                 </div>
               ))}
+            </div>
+
+            {/* Peta Lokasi GPS, Koordinat & Nama Wilayah */}
+            <div className="mb-5">
+              <AttendanceLocationMap record={selected} />
             </div>
 
             {/* Selfie Photo display if available */}

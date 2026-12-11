@@ -123,4 +123,24 @@ class AttendanceGpsRulesTest extends TestCase
         $this->assertSame('GPS_LOCATION_STALE', $stale['code']);
         $this->assertSame(15, $stale['max_age_seconds']);
     }
+
+    public function test_tolerant_geofence_mode_allows_indoor_boundary_uncertainty_while_still_blocking_outside(): void
+    {
+        Setting::set('hospital_latitude', '0');
+        Setting::set('hospital_longitude', '0');
+        Setting::set('attendance_radius_meters', '100');
+        Setting::set('gps_geofence_mode', 'tolerant');
+
+        // Titik sekitar 80 meter dengan akurasi 30 meter: di mode strict dianggap uncertain, di mode tolerant valid inside.
+        $boundaryInside = AttendanceRules::evaluateGeofence(0.0007195, 0, 30);
+        // Titik sekitar 150 meter dengan akurasi 20 meter: tetap berada di luar radius (nearest 130m > 100m).
+        $outside = AttendanceRules::evaluateGeofence(0.001349, 0, 20);
+
+        $this->assertSame('tolerant', $boundaryInside['mode']);
+        $this->assertSame('inside', $boundaryInside['status']);
+        $this->assertTrue($boundaryInside['is_within']);
+
+        $this->assertSame('outside', $outside['status']);
+        $this->assertFalse($outside['is_within']);
+    }
 }

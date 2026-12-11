@@ -422,63 +422,84 @@ class ReportController extends Controller
         }
 
         // Ambil data seluruh karyawan aktif
-        $employees = Employee::with(['user', 'department', 'position'])
+        $employees = Employee::with(['user', 'department'])
             ->where('status', 'active')
             ->get()
             ->sortBy(fn($emp) => ($emp->department?->name ?? 'Umum') . '_' . ($emp->user?->name ?? 'Karyawan'));
 
-        // Generator absensi bekerja per bulan. Gabungkan setiap bulan yang
-        // disentuh rentang, lalu pangkas record persis ke tanggal pilihan admin.
-        $records = collect();
-        for ($cursor = $startDate->copy()->startOfMonth(); $cursor->lte($endDate); $cursor->addMonth()) {
-            $monthRecords = Attendance::getMonthlyReportData($cursor->month, $cursor->year);
-            $records = $records->concat($monthRecords);
-        }
-        $records = $records->filter(function ($record) use ($startDate, $endDate) {
-            $date = $record['date'] instanceof \Carbon\Carbon
-                ? $record['date']->toDateString()
-                : (string)$record['date'];
+        $rangeStartStr = $startDate->toDateString();
+        $rangeEndStr   = $endDate->toDateString();
 
-            return $date >= $startDate->toDateString() && $date <= $endDate->toDateString();
-        });
-        $recordsByEmployee = $records->groupBy('employee_id');
+        // Inisialisasi akumulator per karyawan agar agregasi bulanan hemat memori
+        $statsByEmployee = [];
+        foreach ($employees as $emp) {
+            $statsByEmployee[$emp->id] = [
+                'hadir' => 0,
+                'telat' => 0,
+                'izin'  => 0,
+                'sakit' => 0,
+                'cuti'  => 0,
+                'alpha' => 0,
+                'duration_min' => 0,
+                'early_checkout_count' => 0,
+                'holiday_work_days' => 0,
+                'overtime_by_date' => [],
+            ];
+        }
+
+        // Generator absensi bekerja per bulan dalam mode ringkas, lalu diagregasi langsung ke rentang pilihan admin.
+        for ($cursor = $startDate->copy()->startOfMonth(); $cursor->lte($endDate); $cursor->addMonth()) {
+            $monthRecords = Attendance::getMonthlyReportData($cursor->month, $cursor->year, null, true);
+
+            foreach ($monthRecords as $r) {
+                $empId = (int) ($r['employee_id'] ?? 0);
+                if (!isset($statsByEmployee[$empId])) {
+                    continue;
+                }
+
+                $dateStr = $r['date'] instanceof \Carbon\Carbon
+                    ? $r['date']->toDateString()
+                    : (string) ($r['date'] ?? '');
+
+                if ($dateStr < $rangeStartStr || $dateStr > $rangeEndStr) {
+                    continue;
+                }
+
+                $status = $r['status'] ?? '';
+                if (isset($statsByEmployee[$empId][$status])) {
+                    $statsByEmployee[$empId][$status]++;
+                }
+
+                if (isset($r['duration_min']) && $r['duration_min'] !== null) {
+                    $statsByEmployee[$empId]['duration_min'] += (int) $r['duration_min'];
+                }
+
+                if (!empty($r['is_early_checkout'])) {
+                    $statsByEmployee[$empId]['early_checkout_count']++;
+                }
+
+                if (!empty($r['is_holiday_work'])) {
+                    $statsByEmployee[$empId]['holiday_work_days']++;
+                }
+
+                if (!isset($statsByEmployee[$empId]['overtime_by_date'][$dateStr]) && isset($r['overtime_minutes'])) {
+                    $statsByEmployee[$empId]['overtime_by_date'][$dateStr] = (int) $r['overtime_minutes'];
+                }
+            }
+
+            unset($monthRecords);
+        }
 
         // Pre-fetch overtime requests sekaligus (menghindari N+1 query)
-        $approvedReqsByEmp = \App\Models\OvertimeRequest::whereBetween('date', [
-                $startDate->toDateString(),
-                $endDate->toDateString(),
-            ])
+        $approvedReqsByEmp = \App\Models\OvertimeRequest::whereDate('date', '>=', $rangeStartStr)
+            ->whereDate('date', '<=', $rangeEndStr)
             ->where('status', 'approved')
             ->get()
             ->groupBy('employee_id');
 
         $rekap = [];
         foreach ($employees as $emp) {
-            $empRecords = $recordsByEmployee->get($emp->id, collect());
-
-            // Hitung akumulasi status absensi
-            $hadir = $empRecords->where('status', 'hadir')->count();
-            $telat = $empRecords->where('status', 'telat')->count();
-            $izin  = $empRecords->where('status', 'izin')->count();
-            $sakit = $empRecords->where('status', 'sakit')->count();
-            $cuti  = $empRecords->where('status', 'cuti')->count();
-            $alpha = $empRecords->where('status', 'alpha')->count();
-
-            // Hitung akumulasi durasi kerja dalam menit (gunakan duration_min yang sudah menghitung lintas hari)
-            $totalDurationMin = 0;
-            foreach ($empRecords as $r) {
-                if (isset($r['duration_min']) && $r['duration_min'] !== null) {
-                    $totalDurationMin += (int) $r['duration_min'];
-                } elseif (!empty($r['check_in']) && !empty($r['check_out'])) {
-                    $checkInTime = $r['effective_checkin_time'] ?? $r['check_in'];
-                    $in  = strtotime($checkInTime);
-                    $out = strtotime($r['check_out']);
-                    if ($out < $in) {
-                        $out += 86400; // Shift malam/lintas hari
-                    }
-                    $totalDurationMin += (int) round(($out - $in) / 60);
-                }
-            }
+            $stats = $statsByEmployee[$emp->id];
 
             // Hitung overtime minutes dari OvertimeRequest approved
             $approvedReqs = $approvedReqsByEmp->get($emp->id, collect());
@@ -486,24 +507,18 @@ class ReportController extends Controller
             foreach ($approvedReqs as $req) {
                 if ($req->start_time && $req->end_time) {
                     try {
-                        $start = \Carbon\Carbon::parse($req->start_time);
-                        $end = \Carbon\Carbon::parse($req->end_time);
+                        $start = \Carbon\Carbon::parse($req->start_time, 'Asia/Jakarta');
+                        $end = \Carbon\Carbon::parse($req->end_time, 'Asia/Jakarta');
                         if ($end->lessThan($start)) {
                             $end->addDay();
                         }
-                        $overtimeMinutes += (int) $end->diffInMinutes($start);
-                    } catch (\Exception $e) {
-                        // Ignore
+                        $overtimeMinutes += (int) $start->diffInMinutes($end, true);
+                    } catch (\Throwable $e) {
+                        // Abaikan jika format waktu lembur tidak valid
                     }
                 } else {
-                    $reqDateStr = $req->date instanceof \Carbon\Carbon ? $req->date->toDateString() : (string) $req->date;
-                    $attRecord = $empRecords->first(function($r) use ($reqDateStr) {
-                        $rDate = $r['date'] instanceof \Carbon\Carbon ? $r['date']->toDateString() : $r['date'];
-                        return $rDate === $reqDateStr;
-                    });
-                    if ($attRecord) {
-                        $overtimeMinutes += $attRecord['overtime_minutes'] ?? 0;
-                    }
+                    $reqDateStr = $req->date instanceof \Carbon\Carbon ? $req->date->toDateString() : substr((string) $req->date, 0, 10);
+                    $overtimeMinutes += (int) ($stats['overtime_by_date'][$reqDateStr] ?? 0);
                 }
             }
 
@@ -511,17 +526,17 @@ class ReportController extends Controller
                 'nik_ktp'             => $emp->nik_ktp,
                 'name'                => $emp->user?->name ?? 'Karyawan',
                 'department'          => $emp->department?->name ?? 'Umum',
-                'hadir'               => $hadir,
-                'telat'               => $telat,
-                'izin'                => $izin,
-                'sakit'               => $sakit,
-                'cuti'                => $cuti,
-                'alpha'               => $alpha,
-                'duration_min'        => $totalDurationMin,
+                'hadir'               => $stats['hadir'],
+                'telat'               => $stats['telat'],
+                'izin'                => $stats['izin'],
+                'sakit'               => $stats['sakit'],
+                'cuti'                => $stats['cuti'],
+                'alpha'               => $stats['alpha'],
+                'duration_min'        => $stats['duration_min'],
                 // ── Pulang Cepat & Lembur ──
-                'early_checkout_count'=> $empRecords->where('is_early_checkout', true)->count(),
+                'early_checkout_count'=> $stats['early_checkout_count'],
                 'overtime_minutes'    => $overtimeMinutes,
-                'holiday_work_days'   => $empRecords->where('is_holiday_work', true)->count(),
+                'holiday_work_days'   => $stats['holiday_work_days'],
             ];
         }
 

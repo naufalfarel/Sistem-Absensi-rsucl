@@ -9,7 +9,12 @@ export interface LocationCoords {
 
 export const GPS_PREFERRED_ACCURACY_METERS = 50;
 export const GPS_MAX_ACCURACY_METERS = 100;
-export const GPS_MAX_LOCATION_AGE_MS = 15_000;
+export const GPS_MAX_LOCATION_AGE_MS = 25_000;
+
+export interface RealtimeGpsOptions {
+  maxAccuracyMeters?: number;
+  maxLocationAgeMs?: number;
+}
 
 const GPS_ACQUISITION_TIMEOUT_MS = 20_000;
 
@@ -40,14 +45,16 @@ function positionToCoords(pos: GeolocationPosition): LocationCoords | null {
 export function isLocationUsable(
   coords: LocationCoords | null,
   now = Date.now(),
+  maxAccuracyMeters = GPS_MAX_ACCURACY_METERS,
+  maxLocationAgeMs = GPS_MAX_LOCATION_AGE_MS,
 ) {
   if (!coords) return false;
 
   const age = now - coords.timestamp;
   return (
-    coords.accuracy <= GPS_MAX_ACCURACY_METERS &&
+    coords.accuracy <= maxAccuracyMeters &&
     age >= -1_000 &&
-    age <= GPS_MAX_LOCATION_AGE_MS
+    age <= maxLocationAgeMs
   );
 }
 
@@ -75,13 +82,25 @@ function geolocationErrorMessage(err: GeolocationPositionError) {
   return "GPS belum mendapat lokasi yang cukup akurat. Tunggu beberapa saat lalu coba kembali.";
 }
 
-export function useRealtimeGps() {
+export function useRealtimeGps(options?: RealtimeGpsOptions) {
+  const maxAccuracyMeters =
+    options?.maxAccuracyMeters && Number.isFinite(options.maxAccuracyMeters) && options.maxAccuracyMeters > 0
+      ? options.maxAccuracyMeters
+      : GPS_MAX_ACCURACY_METERS;
+  const maxLocationAgeMs =
+    options?.maxLocationAgeMs && Number.isFinite(options.maxLocationAgeMs) && options.maxLocationAgeMs > 0
+      ? options.maxLocationAgeMs
+      : GPS_MAX_LOCATION_AGE_MS;
+
   const [location, setLocation] = useState<LocationCoords | null>(null);
   const [gpsActive, setGpsActive] = useState(false);
   const [loading, setLoading] = useState(true);
   const [isStabilizing, setIsStabilizing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [freshnessClock, setFreshnessClock] = useState(Date.now());
+
+  const limitsRef = useRef({ maxAccuracyMeters, maxLocationAgeMs });
+  limitsRef.current = { maxAccuracyMeters, maxLocationAgeMs };
 
   const bestLocationRef = useRef<LocationCoords | null>(null);
   const pendingOutlierRef = useRef<LocationCoords | null>(null);
@@ -97,20 +116,34 @@ export function useRealtimeGps() {
 
     const remaining = Math.max(
       0,
-      coords.timestamp + GPS_MAX_LOCATION_AGE_MS - Date.now(),
+      coords.timestamp + limitsRef.current.maxLocationAgeMs - Date.now(),
     );
     freshnessTimeoutRef.current = setTimeout(() => {
       if (mountedRef.current) setFreshnessClock(Date.now());
     }, remaining + 50);
   }, []);
 
+  useEffect(() => {
+    const current = bestLocationRef.current;
+    if (!current || !mountedRef.current) return;
+    const now = Date.now();
+    setFreshnessClock(now);
+    scheduleFreshnessExpiry(current);
+    setErrorMsg(
+      current.accuracy <= maxAccuracyMeters
+        ? null
+        : `Akurasi GPS masih rendah (±${current.accuracy} m, maks ±${maxAccuracyMeters} m). Menunggu sinyal yang lebih presisi.`,
+    );
+  }, [maxAccuracyMeters, maxLocationAgeMs, scheduleFreshnessExpiry]);
+
   const updatePosition = useCallback((pos: GeolocationPosition): LocationCoords | null => {
     const candidate = positionToCoords(pos);
     if (!candidate) return null;
 
+    const { maxAccuracyMeters: maxAcc, maxLocationAgeMs: maxAge } = limitsRef.current;
     const now = Date.now();
     const age = now - candidate.timestamp;
-    if (age > GPS_MAX_LOCATION_AGE_MS || age < -1_000) return null;
+    if (age > maxAge || age < -1_000) return null;
 
     if (mountedRef.current) {
       setGpsActive(true);
@@ -129,8 +162,8 @@ export function useRealtimeGps() {
       );
 
       const needsOutlierConfirmation =
-        isLocationUsable(current, now) &&
-        candidate.accuracy <= GPS_MAX_ACCURACY_METERS &&
+        isLocationUsable(current, now, maxAcc, maxAge) &&
+        candidate.accuracy <= maxAcc &&
         movement > plausibleMovement;
 
       if (needsOutlierConfirmation) {
@@ -149,12 +182,12 @@ export function useRealtimeGps() {
       } else if (candidate.accuracy < current.accuracy) {
         accepted = true;
       } else if (
-        candidate.accuracy <= GPS_MAX_ACCURACY_METERS &&
-        currentAge > GPS_MAX_LOCATION_AGE_MS
+        candidate.accuracy <= maxAcc &&
+        currentAge > maxAge
       ) {
         accepted = true;
       } else if (
-        candidate.accuracy <= GPS_MAX_ACCURACY_METERS &&
+        candidate.accuracy <= maxAcc &&
         candidate.timestamp > current.timestamp &&
         movement <= plausibleMovement
       ) {
@@ -172,9 +205,9 @@ export function useRealtimeGps() {
       setFreshnessClock(now);
       scheduleFreshnessExpiry(candidate);
       setErrorMsg(
-        candidate.accuracy <= GPS_MAX_ACCURACY_METERS
+        candidate.accuracy <= maxAcc
           ? null
-          : `Akurasi GPS masih rendah (±${candidate.accuracy} m). Menunggu sinyal yang lebih presisi.`,
+          : `Akurasi GPS masih rendah (±${candidate.accuracy} m, maks ±${maxAcc} m). Menunggu sinyal yang lebih presisi.`,
       );
     }
     return candidate;
@@ -236,11 +269,12 @@ export function useRealtimeGps() {
           setLoading(false);
         }
 
+        const { maxAccuracyMeters: maxAcc, maxLocationAgeMs: maxAge } = limitsRef.current;
         const usableCoords = message
           ? null
-          : coords && isLocationUsable(coords)
+          : coords && isLocationUsable(coords, Date.now(), maxAcc, maxAge)
             ? coords
-            : bestCandidate && isLocationUsable(bestCandidate)
+            : bestCandidate && isLocationUsable(bestCandidate, Date.now(), maxAcc, maxAge)
               ? bestCandidate
               : null;
 
@@ -261,7 +295,7 @@ export function useRealtimeGps() {
         const finalMessage =
           message ??
           (bestCandidate
-            ? `Akurasi GPS baru ±${bestCandidate.accuracy} m. Diperlukan maksimal ±${GPS_MAX_ACCURACY_METERS} m; coba dekat jendela atau area terbuka.`
+            ? `Akurasi GPS baru ±${bestCandidate.accuracy} m. Diperlukan maksimal ±${maxAcc} m; coba dekat jendela atau area terbuka.`
             : "Lokasi GPS belum terbaca. Pastikan GPS dan Lokasi Presisi aktif, lalu coba kembali.");
         if (mountedRef.current) {
           setGpsActive(false);
@@ -280,9 +314,11 @@ export function useRealtimeGps() {
           const candidate = updatePosition(position);
           if (!candidate) return;
 
+          const { maxAccuracyMeters: maxAcc, maxLocationAgeMs: maxAge } = limitsRef.current;
+
           if (
             !bestCandidate ||
-            !isLocationUsable(bestCandidate) ||
+            !isLocationUsable(bestCandidate, Date.now(), maxAcc, maxAge) ||
             candidate.accuracy < bestCandidate.accuracy ||
             (candidate.accuracy === bestCandidate.accuracy &&
               candidate.timestamp > bestCandidate.timestamp)
@@ -296,12 +332,13 @@ export function useRealtimeGps() {
           // memenuhi batas akurasi. Ini mencegah iPhone selalu menunggu 20 detik
           // lalu kehilangan fix pertama karena sudah kedaluwarsa.
           if (
-            candidate.accuracy <= GPS_MAX_ACCURACY_METERS &&
+            candidate.accuracy <= maxAcc &&
             singleFixTimeoutId === null
           ) {
             singleFixTimeoutId = setTimeout(() => {
               singleFixTimeoutId = null;
-              if (bestCandidate && isLocationUsable(bestCandidate)) {
+              const limits = limitsRef.current;
+              if (bestCandidate && isLocationUsable(bestCandidate, Date.now(), limits.maxAccuracyMeters, limits.maxLocationAgeMs)) {
                 finish(bestCandidate);
               }
             }, 5_000);
@@ -312,7 +349,7 @@ export function useRealtimeGps() {
           // hanya memberi satu fix (umum pada iOS), fix terbaik tetap dapat
           // digunakan ketika batas waktu berakhir.
           if (candidate.accuracy <= GPS_PREFERRED_ACCURACY_METERS) {
-            if (preferredCandidate && isLocationUsable(preferredCandidate)) {
+            if (preferredCandidate && isLocationUsable(preferredCandidate, Date.now(), maxAcc, maxAge)) {
               const consistencyRadius = Math.max(
                 25,
                 (preferredCandidate.accuracy + candidate.accuracy) / 2 + 10,
@@ -445,12 +482,12 @@ export function useRealtimeGps() {
     ? Math.max(0, freshnessClock - location.timestamp)
     : null;
   const isLocationAccurate = Boolean(
-    location && location.accuracy <= GPS_MAX_ACCURACY_METERS,
+    location && location.accuracy <= maxAccuracyMeters,
   );
   const isLocationFresh = Boolean(
     location &&
       locationAgeMs !== null &&
-      locationAgeMs <= GPS_MAX_LOCATION_AGE_MS,
+      locationAgeMs <= maxLocationAgeMs,
   );
   const isLocationReady = Boolean(
     gpsActive && !isStabilizing && isLocationAccurate && isLocationFresh,
@@ -465,6 +502,8 @@ export function useRealtimeGps() {
     isLocationAccurate,
     isLocationFresh,
     locationAgeMs,
+    maxAccuracyMeters,
+    maxLocationAgeMs,
     errorMsg,
     refreshLocation,
     acquireFreshPosition,

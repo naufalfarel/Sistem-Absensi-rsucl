@@ -109,6 +109,9 @@ export function SettingsTab() {
   const [hospLat, setHospLat]             = useState('5.552740480177099');
   const [hospLng, setHospLng]             = useState('95.33486560781716');
   const [enableGpsValidation, setEnableGpsValidation] = useState(true);
+  const [gpsGeofenceMode, setGpsGeofenceMode] = useState<'strict' | 'tolerant'>('strict');
+  const [gpsMaxAccuracy, setGpsMaxAccuracy] = useState('100');
+  const [gpsMaxAge, setGpsMaxAge]           = useState('30');
   const [configSaved, setConfigSaved]     = useState(false);
   const [configError, setConfigError]     = useState('');
 
@@ -174,6 +177,11 @@ export function SettingsTab() {
         setHospLat(res.data.hospital_latitude || res.data.hospital_lat || '5.552740480177099');
         setHospLng(res.data.hospital_longitude || res.data.hospital_lng || '95.33486560781716');
         if (res.data.enable_gps_validation !== undefined) setEnableGpsValidation(res.data.enable_gps_validation === '1');
+        if (res.data.gps_geofence_mode === 'tolerant' || res.data.gps_geofence_mode === 'strict') {
+          setGpsGeofenceMode(res.data.gps_geofence_mode);
+        }
+        if (res.data.gps_max_accuracy_meters) setGpsMaxAccuracy(String(res.data.gps_max_accuracy_meters));
+        if (res.data.gps_max_age_seconds) setGpsMaxAge(String(res.data.gps_max_age_seconds));
         if (res.data.notif_email !== undefined) setNotifEmail(res.data.notif_email === '1');
         if (res.data.notif_late !== undefined) setNotifLate(res.data.notif_late === '1');
         if (res.data.notif_leave !== undefined) setNotifLeave(res.data.notif_leave === '1');
@@ -466,6 +474,16 @@ export function SettingsTab() {
       setConfigError('Radius Geofence GPS harus bernilai antara 1 hingga 50.000 meter.');
       return;
     }
+    const parsedMaxAcc = Number(gpsMaxAccuracy);
+    if (!Number.isFinite(parsedMaxAcc) || parsedMaxAcc < 10 || parsedMaxAcc > 2000) {
+      setConfigError('Batas Akurasi GPS Maksimal harus bernilai antara 10 hingga 2.000 meter.');
+      return;
+    }
+    const parsedMaxAge = Number(gpsMaxAge);
+    if (!Number.isInteger(parsedMaxAge) || parsedMaxAge < 5 || parsedMaxAge > 300) {
+      setConfigError('Masa Berlaku Pembacaan GPS harus bernilai antara 5 hingga 300 detik.');
+      return;
+    }
     try {
       const res = await settingApi.update({
         gps_radius: radius,
@@ -475,6 +493,9 @@ export function SettingsTab() {
         hospital_longitude: hospLng,
         attendance_radius_meters: radius,
         enable_gps_validation: enableGpsValidation ? '1' : '0',
+        gps_geofence_mode: gpsGeofenceMode,
+        gps_max_accuracy_meters: String(parsedMaxAcc),
+        gps_max_age_seconds: String(parsedMaxAge),
         checkin_open: checkinOpen,
         late_limit: lateLimit,
         close_checkin: closeCheckin,
@@ -1409,13 +1430,105 @@ export function SettingsTab() {
           </div>
 
           <div>
-            <label className="block text-[12px] font-medium text-gray-600 mb-1.5">Radius Geofence GPS (meter)</label>
+            <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+              <label className="block text-[12px] font-medium text-gray-600">Radius Geofence GPS (meter)</label>
+              <button
+                type="button"
+                onClick={() => {
+                  setGpsGeofenceMode('tolerant');
+                  setRadius(prev => (Number(prev) < 150 ? '150' : prev));
+                  setGpsMaxAccuracy('200');
+                  setGpsMaxAge('45');
+                }}
+                className="text-[11px] font-semibold text-[#16A34A] bg-green-50 border border-green-200 px-2.5 py-1 rounded-lg hover:bg-green-100 transition-colors cursor-pointer"
+              >
+                Terapkan Setelan Ramah HP Lama & iPhone
+              </button>
+            </div>
             <div className="relative">
               <MapPin size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
               <input type="number" value={radius} onChange={e => setRadius(e.target.value)} min="1" max="50000"
                 className="w-full pl-10 pr-4 py-2.5 border border-gray-200 rounded-xl text-[13px] bg-gray-50 focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/15 transition-all" />
             </div>
-            <p className="text-[11px] text-gray-400 mt-1">Dapat diatur bebas oleh Admin (contoh: 100m, 500m, 1.000m, dll). Karyawan hanya dapat absen dalam radius ini jika Validasi GPS diaktifkan.</p>
+            <p className="text-[11px] text-gray-400 mt-1">Dapat diatur bebas oleh Admin (disarankan 150–250m untuk mencakup bangunan RS beserta akurasi indoor).</p>
+          </div>
+
+          {/* Mode Validasi Area & Toleransi Akurasi HP Lama / iPhone */}
+          <div className="pt-2 border-t border-gray-100 space-y-3">
+            <div>
+              <label className="block text-[12px] font-semibold text-gray-700 mb-2">
+                Mode Evaluasi Radius GPS (Geofence)
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setGpsGeofenceMode('tolerant')}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    gpsGeofenceMode === 'tolerant'
+                      ? 'bg-green-50 border-[#16A34A] ring-2 ring-[#16A34A]/15'
+                      : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  <p className={`text-[12px] font-bold ${gpsGeofenceMode === 'tolerant' ? 'text-[#15803D]' : 'text-gray-700'}`}>
+                    Ramah Indoor / HP Lama & iPhone
+                  </p>
+                  <p className="text-[10.5px] text-gray-500 mt-0.5 leading-relaxed">
+                    Mengizinkan absen selama area akurasi menyentuh radius RS (menghindari gagal "Posisi di Batas" di dalam gedung).
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGpsGeofenceMode('strict')}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    gpsGeofenceMode === 'strict'
+                      ? 'bg-green-50 border-[#16A34A] ring-2 ring-[#16A34A]/15'
+                      : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  <p className={`text-[12px] font-bold ${gpsGeofenceMode === 'strict' ? 'text-[#15803D]' : 'text-gray-700'}`}>
+                    Ketat (Strict)
+                  </p>
+                  <p className="text-[10.5px] text-gray-500 mt-0.5 leading-relaxed">
+                    Seluruh lingkaran ketidakpastian GPS (jarak + akurasi) wajib berada di dalam radius rumah sakit.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-gray-600 mb-1.5">
+                  Batas Akurasi GPS Maksimal (meter)
+                </label>
+                <input
+                  type="number"
+                  value={gpsMaxAccuracy}
+                  onChange={e => setGpsMaxAccuracy(e.target.value)}
+                  min="10"
+                  max="2000"
+                  className="w-full px-3.5 py-2.5 border border-gray-200 rounded-xl text-[13px] bg-gray-50 focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/15 transition-all"
+                />
+                <p className="text-[10.5px] text-gray-400 mt-1">
+                  Standar 100 m. Naikkan ke 150–250 m bila Android lama / iPhone sulit mengunci GPS indoor.
+                </p>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-gray-600 mb-1.5">
+                  Masa Berlaku Pembacaan GPS (detik)
+                </label>
+                <input
+                  type="number"
+                  value={gpsMaxAge}
+                  onChange={e => setGpsMaxAge(e.target.value)}
+                  min="5"
+                  max="300"
+                  className="w-full px-3.5 py-2.5 border border-gray-200 rounded-xl text-[13px] bg-gray-50 focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/15 transition-all"
+                />
+                <p className="text-[10.5px] text-gray-400 mt-1">
+                  Standar 30 detik. Naikkan ke 45 detik agar HP lama tidak kehabisan waktu saat mengambil foto selfie.
+                </p>
+              </div>
+            </div>
           </div>
 
           {/* Koordinat RS */}

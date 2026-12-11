@@ -123,6 +123,7 @@ class Attendance extends Model
         if (!$checkInTime || !$this->check_out) return null;
         $in  = strtotime($checkInTime);
         $out = strtotime($this->check_out);
+        if ($in === false || $out === false) return null;
         if ($out < $in) {
             $out += 86400; // Shift malam/lintas hari
         }
@@ -133,25 +134,35 @@ class Attendance extends Model
      * Menghasilkan data laporan bulanan secara real-time untuk bulan dan tahun tertentu.
      * Metode ini mengkalkulasi ketidakhadiran (Alpa), cuti/izin, dan kehadiran reguler
      * berdasarkan jadwal shift yang dimiliki karyawan.
-     * 
+     *
      * @param int $month Bulan laporan (1-12)
      * @param int $year Tahun laporan (misal: 2026)
      * @param int|null $employeeId ID Karyawan tertentu jika ingin memfilter data per karyawan
+     * @param bool $compact Mode ringkas hemat memori untuk agregasi rekap bulanan
      * @return array Daftar record laporan kehadiran karyawan
      */
-    public static function getMonthlyReportData(int $month, int $year, ?int $employeeId = null): array
+    public static function getMonthlyReportData(int $month, int $year, ?int $employeeId = null, bool $compact = false): array
     {
-        // 1. Tentukan tanggal awal dan akhir bulan yang dilaporkan
-        $startDate = Carbon::createFromDate($year, $month, 1)->startOfMonth();
-        $endDate = Carbon::createFromDate($year, $month, 1)->endOfMonth();
+        $month = max(1, min(12, $month));
+        $year = max(2020, min(2100, $year));
 
-        // 2. Ambil data karyawan yang aktif beserta relasinya
-        $employeesQuery = Employee::with(['user', 'department', 'position', 'schedules'])
+        // 1. Tentukan tanggal awal dan akhir bulan yang dilaporkan
+        $startDate = Carbon::createFromDate($year, $month, 1, 'Asia/Jakarta')->startOfMonth();
+        $endDate = $startDate->copy()->endOfMonth();
+
+        // 2. Ambil data karyawan yang aktif beserta relasinya (termasuk children shift untuk resolusi tanpa N+1)
+        $employeeRelations = $compact
+            ? ['user', 'department', 'schedules.children']
+            : ['user', 'department', 'position', 'schedules.children'];
+        $employeesQuery = Employee::with($employeeRelations)
             ->where('status', 'active');
         if ($employeeId) {
             $employeesQuery->where('id', $employeeId);
         }
         $employees = $employeesQuery->get();
+
+        // Pre-load master shift beserta sub-shift anak sekali saja agar resolusi di dalam loop bebas query
+        $schedulesById = Schedule::with('children')->get()->keyBy('id');
 
         // 3. Ambil data kehadiran aktual di bulan tersebut
         $attendancesQuery = self::with(['schedule'])
@@ -189,14 +200,24 @@ class Attendance extends Model
         ];
 
         // Batasi pengecekan Alpa hingga hari ini (jika memeriksa bulan berjalan, agar hari esok tidak dianggap Alpa)
-        $today = Carbon::today('Asia/Jakarta');
+        $nowRef = Carbon::now('Asia/Jakarta');
+        $today = $nowRef->copy()->startOfDay();
         $limitDate = $endDate->gt($today) ? $today : $endDate;
 
         // Cari tanggal absensi pertama di sistem untuk menghindari pembuatan record Alpa sebelum sistem diimplementasikan
-        $firstAttendanceDate = self::orderBy('date', 'asc')->value('date');
-        $systemStartDate = $firstAttendanceDate
-            ? Carbon::parse($firstAttendanceDate)->startOfDay()
-            : $today; // Jika tidak ada data sama sekali, gunakan hari ini sebagai default
+        $firstAttendanceDate = null;
+        try {
+            $firstAttendanceDate = self::min('date');
+        } catch (\Throwable) {
+            $firstAttendanceDate = null;
+        }
+        try {
+            $systemStartDate = $firstAttendanceDate
+                ? Carbon::parse($firstAttendanceDate, 'Asia/Jakarta')->startOfDay()
+                : $today;
+        } catch (\Throwable) {
+            $systemStartDate = $today;
+        }
 
         // Pre-fetch semua roster tanggal spesifik (work_date) untuk bulan ini
         $dateRosters = collect();
@@ -207,6 +228,7 @@ class Attendance extends Model
                     ->whereYear('employee_schedule.work_date', $year)
                     ->whereMonth('employee_schedule.work_date', $month)
                     ->whereNotNull('employee_schedule.work_date')
+                    ->when($employeeId, fn($q) => $q->where('employee_schedule.employee_id', $employeeId))
                     ->select(
                         'employee_schedule.employee_id',
                         'employee_schedule.work_date',
@@ -215,10 +237,11 @@ class Attendance extends Model
                         'schedules.start_time',
                         'schedules.end_time',
                         'schedules.checkin_window_end_time',
+                        'schedules.parent_id',
                         'schedules.id as schedule_id'
                     )
                     ->get()
-                    ->groupBy(fn($r) => $r->employee_id . '_' . $r->work_date);
+                    ->groupBy(fn($r) => $r->employee_id . '_' . substr((string) $r->work_date, 0, 10));
             }
         } catch (\Throwable $e) {
             \Illuminate\Support\Facades\Log::warning('dateRosters fetch notice: ' . $e->getMessage());
@@ -226,9 +249,10 @@ class Attendance extends Model
         }
 
         // Pre-fetch seluruh hari libur dan penugasan libur bulan ini (menghindari ribuan query di dalam loop)
-        $holidaysByDate = \App\Models\Holiday::whereBetween('date', [$startDate->toDateString(), $endDate->toDateString()])
+        $holidaysByDate = \App\Models\Holiday::whereYear('date', $year)
+            ->whereMonth('date', $month)
             ->get()
-            ->keyBy(fn($h) => $h->date instanceof Carbon ? $h->date->toDateString() : (string) $h->date);
+            ->keyBy(fn($h) => $h->date instanceof Carbon ? $h->date->toDateString() : substr((string) $h->date, 0, 10));
         $holidayIds = $holidaysByDate->pluck('id')->all();
         $holidayAssignedSet = !empty($holidayIds)
             ? \App\Models\HolidayWorkAssignment::whereIn('holiday_id', $holidayIds)
@@ -242,6 +266,64 @@ class Attendance extends Model
             if (empty($path)) return null;
             if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://') || str_starts_with($path, 'data:')) return $path;
             return url($path);
+        };
+
+        $resolveEffectiveShift = function(self $attRecord, ?object $matchingShift, Carbon $date, Employee $emp) use ($schedulesById): object {
+            if (
+                $attRecord->relationLoaded('schedule')
+                && $attRecord->schedule
+                && (!empty($attRecord->schedule->end_time) || !empty($attRecord->schedule->start_time))
+            ) {
+                return $attRecord->schedule;
+            }
+
+            $schedId = $attRecord->schedule_id ?? ($matchingShift->schedule_id ?? ($matchingShift->id ?? null));
+            $schedModel = $schedId ? $schedulesById->get($schedId) : null;
+
+            if ($schedModel && $schedModel->parent_id === null && $schedModel->children->isNotEmpty()) {
+                $children = \App\Support\AttendanceRules::selectChildrenForDate(
+                    $schedModel->children,
+                    $date,
+                    $emp,
+                    (string) ($schedModel->name ?? '')
+                );
+
+                if (count($children) === 1) {
+                    return $children[0];
+                }
+
+                if (count($children) > 1) {
+                    $checkInStr = $attRecord->check_in ? \App\Support\AttendanceRules::normalizeTimeString($attRecord->check_in, '') : '';
+                    if ($checkInStr !== '') {
+                        $inMins = (int) substr($checkInStr, 0, 2) * 60 + (int) substr($checkInStr, 3, 2);
+                        $bestChild = $children[0];
+                        $bestDiff = 99999;
+                        foreach ($children as $child) {
+                            $childStart = \App\Support\AttendanceRules::normalizeTimeString($child->start_time, '08:00:00');
+                            $startMins = (int) substr($childStart, 0, 2) * 60 + (int) substr($childStart, 3, 2);
+                            $rawDiff = abs($inMins - $startMins);
+                            $diff = min($rawDiff, 1440 - $rawDiff);
+                            if ($diff < $bestDiff) {
+                                $bestDiff = $diff;
+                                $bestChild = $child;
+                            }
+                        }
+                        return $bestChild;
+                    }
+
+                    return $children[0];
+                }
+            }
+
+            if ($matchingShift && (!empty($matchingShift->end_time) || !empty($matchingShift->start_time))) {
+                return $matchingShift;
+            }
+
+            if ($schedModel && (!empty($schedModel->end_time) || !empty($schedModel->start_time))) {
+                return $schedModel;
+            }
+
+            return (object) ['start_time' => '08:30:00', 'end_time' => '17:00:00'];
         };
 
         // 5. Lakukan looping untuk setiap hari kalender dalam bulan tersebut
@@ -303,21 +385,45 @@ class Attendance extends Model
                             if ($attRecord->check_in) {
                                 $inSec = strtotime($attRecord->check_in);
                                 $outSec = strtotime($attRecord->jam_pulang_normal);
-                                if ($outSec < $inSec) {
-                                    $outSec += 86400; // overnight shift
+                                if ($inSec !== false && $outSec !== false) {
+                                    if ($outSec < $inSec) {
+                                        $outSec += 86400; // overnight shift
+                                    }
+                                    $durationMin = (int) round(($outSec - $inSec) / 60);
+                                    if ($durationMin < 0) $durationMin = 0;
                                 }
-                                $durationMin = (int) round(($outSec - $inSec) / 60);
-                                if ($durationMin < 0) $durationMin = 0;
                             }
                         }
 
-                        $isIncomplete = \App\Support\AttendanceRules::isAttendanceIncomplete($attRecord, $emp);
+                        $isIncomplete = false;
+                        if ($attRecord->check_in !== null && $attRecord->check_out === null) {
+                            $effectiveShift = $resolveEffectiveShift($attRecord, $matchingShift, $date, $emp);
+                            $isIncomplete = \App\Support\AttendanceRules::isAttendanceIncomplete(
+                                $attRecord,
+                                $emp,
+                                $nowRef,
+                                $effectiveShift
+                            );
+                        }
                         $displayStatus = $isIncomplete ? 'tidak_lengkap' : $attRecord->status;
 
                         // Jika absensi tidak lengkap, sembunyikan checkout dan durasi
                         if ($isIncomplete) {
                             $checkOut    = null;
                             $durationMin = null;
+                        }
+
+                        if ($compact) {
+                            $reportRecords[] = [
+                                'employee_id' => $emp->id,
+                                'date' => $dateStr,
+                                'status' => $attRecord->status,
+                                'duration_min' => $durationMin,
+                                'overtime_minutes' => $attRecord->overtime_minutes,
+                                'is_early_checkout' => (bool)$attRecord->is_early_checkout,
+                                'is_holiday_work' => (bool)$attRecord->is_holiday_work,
+                            ];
+                            continue;
                         }
 
                         $reportRecords[] = [
@@ -361,9 +467,11 @@ class Attendance extends Model
                             'durasi_lembur_menit' => $attRecord->durasi_lembur_menit,
                             'keterangan_lembur' => $attRecord->keterangan_lembur,
                             'status_approval_lembur' => $attRecord->status_approval_lembur,
+                            'is_early_checkout' => (bool)$attRecord->is_early_checkout,
                             'is_overtime' => (bool)$attRecord->is_overtime,
                             'overtime_minutes' => $attRecord->overtime_minutes,
                             'overtime_status' => $attRecord->overtime_status,
+                            'is_holiday_work' => (bool)$attRecord->is_holiday_work,
                             'shift_name' => $attRecord->schedule ? $attRecord->schedule->name : $shiftName,
                             'shift_type' => $matchingShiftType ?? 'normal',
                         ];
@@ -378,6 +486,19 @@ class Attendance extends Model
                     });
 
                     if ($matchingLeave) {
+                        if ($compact) {
+                            $reportRecords[] = [
+                                'employee_id' => $emp->id,
+                                'date' => $dateStr,
+                                'status' => $matchingLeave->type,
+                                'duration_min' => null,
+                                'overtime_minutes' => 0,
+                                'is_early_checkout' => false,
+                                'is_holiday_work' => false,
+                            ];
+                            continue;
+                        }
+
                         $reportRecords[] = [
                             'id' => null,
                             'employee_id' => $emp->id,
@@ -411,6 +532,8 @@ class Attendance extends Model
                             'checkout_longitude'       => null,
                             'checkin_distance_meters'  => null,
                             'checkout_distance_meters' => null,
+                            'is_early_checkout'        => false,
+                            'is_holiday_work'          => false,
 
                             'shift_name' => $shiftName,
                             'shift_type' => $matchingShiftType ?? 'normal',
@@ -432,31 +555,21 @@ class Attendance extends Model
                             $note = 'Tidak Hadir Tanpa Keterangan';
 
                             if ($date->isToday()) {
-                                if ($matchingShift && !empty($matchingShift->start_time) && !empty($matchingShift->end_time)) {
-                                    $now = Carbon::now('Asia/Jakarta');
-                                    $shiftStart = $matchingShift->start_time; // "HH:mm:ss"
-                                    $resolvedCloseTime = $matchingShift->checkin_window_end_time;
-                                    if (empty($resolvedCloseTime)) {
-                                        $startCarbon = Carbon::parse($matchingShift->start_time);
-                                        $endCarbon = Carbon::parse($matchingShift->end_time);
-                                        if ($endCarbon->lt($startCarbon)) {
-                                            $endCarbon->addDay();
-                                        }
-                                        $duration = $startCarbon->diffInMinutes($endCarbon);
-                                        $half = (int) ($duration / 2);
-                                        $resolvedCloseTime = $startCarbon->copy()->addMinutes($half)->format('H:i:s');
-                                    }
-                                    $shiftStartCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($shiftStart);
-                                    $closeLimitCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($resolvedCloseTime);
+                                $status = 'belum_hadir';
+                                $note = 'Belum Absen Masuk';
+                            }
 
-                                    if ($date->isToday()) {
-                                        $status = 'belum_hadir';
-                                        $note = 'Belum Absen Masuk';
-                                    }
-                                } else {
-                                    $status = 'belum_hadir';
-                                    $note = 'Belum Absen Masuk';
-                                }
+                            if ($compact) {
+                                $reportRecords[] = [
+                                    'employee_id' => $emp->id,
+                                    'date' => $dateStr,
+                                    'status' => $status,
+                                    'duration_min' => null,
+                                    'overtime_minutes' => 0,
+                                    'is_early_checkout' => false,
+                                    'is_holiday_work' => false,
+                                ];
+                                continue;
                             }
 
                             $reportRecords[] = [
@@ -492,6 +605,8 @@ class Attendance extends Model
                                 'checkout_longitude'       => null,
                                 'checkin_distance_meters'  => null,
                                 'checkout_distance_meters' => null,
+                                'is_early_checkout'        => false,
+                                'is_holiday_work'          => false,
 
                                 'shift_name' => $shiftName,
                                 'shift_type' => $matchingShiftType ?? 'normal',
@@ -502,16 +617,18 @@ class Attendance extends Model
             }
         }
 
-        // 6. Urutkan laporan berdasarkan tanggal terbaru (desc), lalu nama departemen (asc), lalu nama karyawan (asc)
-        usort($reportRecords, function($a, $b) {
-            $dateComp = strcmp($b['date'], $a['date']);
-            if ($dateComp !== 0) return $dateComp;
+        if (!$compact) {
+            // 6. Urutkan laporan berdasarkan tanggal terbaru (desc), lalu nama departemen (asc), lalu nama karyawan (asc)
+            usort($reportRecords, function($a, $b) {
+                $dateComp = strcmp($b['date'], $a['date']);
+                if ($dateComp !== 0) return $dateComp;
 
-            $deptComp = strcmp($a['employee']['department'], $b['employee']['department']);
-            if ($deptComp !== 0) return $deptComp;
+                $deptComp = strcmp($a['employee']['department'], $b['employee']['department']);
+                if ($deptComp !== 0) return $deptComp;
 
-            return strcmp($a['employee']['name'], $b['employee']['name']);
-        });
+                return strcmp($a['employee']['name'], $b['employee']['name']);
+            });
+        }
 
         return $reportRecords;
     }

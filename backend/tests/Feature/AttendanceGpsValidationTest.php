@@ -11,6 +11,7 @@ use App\Models\User;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -385,5 +386,117 @@ class AttendanceGpsValidationTest extends TestCase
             'location_note' => 'Lobi RSUCL',
             'photo' => UploadedFile::fake()->image('checkin.jpg'),
         ];
+    }
+
+    public function test_reverse_geocode_requires_admin_or_pj_and_caches_area_name(): void
+    {
+        $this->actingAs($this->user)
+            ->getJson('/api/attendance/location-name?lat=5.55274&lng=95.33486')
+            ->assertForbidden();
+
+        Http::fake([
+            'nominatim.openstreetmap.org/*' => Http::response([
+                'display_name' => 'Jl. Politeknik Aceh, Beurawe, Kuta Alam, Kota Banda Aceh, Aceh',
+                'address' => [
+                    'road' => 'Jl. Politeknik Aceh',
+                    'village' => 'Beurawe',
+                    'subdistrict' => 'Kuta Alam',
+                    'city' => 'Kota Banda Aceh',
+                ],
+            ], 200),
+        ]);
+
+        $admin = User::factory()->create(['role' => 'admin']);
+        $pjBagian = User::factory()->create(['role' => 'pj_bagian']);
+
+        $resAdmin = $this->actingAs($admin)
+            ->getJson('/api/attendance/location-name?lat=5.55274&lng=95.33486');
+        $resAdmin->assertOk()->assertJson([
+            'success' => true,
+            'data' => [
+                'area_name' => 'Jl. Politeknik Aceh, Beurawe, Kuta Alam, Kota Banda Aceh',
+                'road' => 'Jl. Politeknik Aceh',
+                'village' => 'Beurawe',
+                'district' => 'Kuta Alam',
+                'city' => 'Kota Banda Aceh',
+            ],
+        ]);
+
+        // Koordinat dalam grid 4 desimal yang sama memakai cache tanpa hit API lagi
+        $resPj = $this->actingAs($pjBagian)
+            ->getJson('/api/attendance/location-name?lat=5.55272&lng=95.33489');
+        $resPj->assertOk()->assertJson([
+            'success' => true,
+            'data' => [
+                'area_name' => 'Jl. Politeknik Aceh, Beurawe, Kuta Alam, Kota Banda Aceh',
+            ],
+        ]);
+
+        Http::assertSentCount(1);
+    }
+
+    public function test_reverse_geocode_handles_external_failure_gracefully(): void
+    {
+        Http::fake([
+            'nominatim.openstreetmap.org/*' => Http::response('Service Unavailable', 503),
+        ]);
+
+        $admin = User::factory()->create(['role' => 'admin']);
+
+        $this->actingAs($admin)
+            ->getJson('/api/attendance/location-name?lat=5.1234&lng=95.5678')
+            ->assertOk()
+            ->assertJson([
+                'success' => true,
+                'data' => null,
+            ]);
+    }
+
+    public function test_admin_can_configure_tolerant_geofence_and_higher_gps_limits_for_legacy_devices(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+
+        $this->actingAs($admin)
+            ->putJson('/api/settings', [
+                'gps_geofence_mode' => 'tolerant',
+                'gps_max_accuracy_meters' => 200,
+                'gps_max_age_seconds' => 45,
+            ])
+            ->assertOk()
+            ->assertJson(['success' => true]);
+
+        $this->actingAs($admin)
+            ->getJson('/api/settings')
+            ->assertOk()
+            ->assertJsonPath('data.gps_geofence_mode', 'tolerant')
+            ->assertJsonPath('data.gps_max_accuracy_meters', '200')
+            ->assertJsonPath('data.gps_max_age_seconds', '45');
+
+        // Pegawai di dalam gedung (~80m dari titik RS) dengan akurasi HP lama 150m & umur 40 detik -> diterima.
+        $payload = $this->checkInPayload(5.55345998, 95.33486560781716, 150);
+        $payload['location_timestamp'] = ($this->now->getTimestamp() - 40) * 1000;
+
+        $this->actingAs($this->user)
+            ->postJson('/api/attendance/check-in', $payload)
+            ->assertOk()
+            ->assertJson(['success' => true]);
+
+        // Pegawai lain yang posisinya jauh (~500m dari RS) meski akurasi 150m -> tetap ditolak.
+        $otherUser = User::factory()->create(['role' => 'employee']);
+        $otherEmp = Employee::create([
+            'user_id' => $otherUser->id,
+            'nik_ktp' => 'GPS-FAR-'.uniqid(),
+            'status' => 'active',
+        ]);
+        $otherEmp->schedules()->attach($this->schedule->id, ['day_of_week' => 'Selasa']);
+
+        $farPayload = $this->checkInPayload(5.55723, 95.33486560781716, 150);
+        $this->actingAs($otherUser)
+            ->postJson('/api/attendance/check-in', $farPayload)
+            ->assertStatus(422)
+            ->assertJson([
+                'success' => false,
+                'code' => 'GPS_OUTSIDE_GEOFENCE',
+            ]);
     }
 }

@@ -532,8 +532,12 @@ export interface AttendanceRecord {
   checkin_distance_meters?: number | null;
   checkout_distance_meters?: number | null;
 
+  schedule_id?: number | null;
   shift_name?: string | null;
   shift_type?: "normal" | "dinas_luar";
+  shift_start_time?: string | null;
+  shift_end_time?: string | null;
+  is_dinas_luar?: boolean;
   dinas_reason?: string | null;
 
   // Pulang Cepat (Early Checkout)
@@ -565,6 +569,46 @@ export interface AttendanceRecord {
   start_date?: string;
   end_date?: string;
   days?: number;
+}
+
+export interface ScheduleAvailabilityItem {
+  key: string;
+  schedule_id: number | null;
+  name: string;
+  start_time: string | null;
+  end_time: string | null;
+  shift_type: "normal" | "dinas_luar" | string;
+  scheduled_employees: number;
+  bisa_absen: number;
+  checked_in: number;
+  belum_hadir: number;
+  alpha: number;
+  cuti: number;
+}
+
+export interface ScheduleAvailabilitySummary {
+  mode: "daily" | "range";
+  date?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  total_pegawai_aktif: number;
+  terjadwal: number;
+  bisa_absen: number;
+  libur_atau_tanpa_jadwal: number;
+  schedule_count: number;
+  schedules: ScheduleAvailabilityItem[];
+}
+
+/**
+ * Hasil reverse geocoding koordinat GPS menjadi nama wilayah administratif.
+ */
+export interface ReverseGeocodeResult {
+  area_name: string;
+  full_address?: string;
+  road?: string | null;
+  village?: string | null;
+  district?: string | null;
+  city?: string | null;
 }
 
 /**
@@ -781,6 +825,8 @@ export const attendanceApi = {
     date_to?: string;
     search?: string;
     department_id?: string;
+    schedule_id?: number | string;
+    shift_name?: string;
     status?: string[];
     page?: number;
     per_page?: number;
@@ -792,6 +838,9 @@ export const attendanceApi = {
     if (params.search) query.append("search", params.search);
     if (params.department_id)
       query.append("department_id", params.department_id);
+    if (params.schedule_id !== undefined && params.schedule_id !== "")
+      query.append("schedule_id", String(params.schedule_id));
+    if (params.shift_name) query.append("shift_name", params.shift_name);
     if (params.page) query.append("page", String(params.page));
     if (params.per_page) query.append("per_page", String(params.per_page));
     if (params.status && params.status.length > 0) {
@@ -829,11 +878,18 @@ export const attendanceApi = {
         hadir: number;
         terlambat: number;
         alpha: number;
+        belum_hadir?: number;
         cuti: number;
         tidak_lengkap: number;
+        schedule_summary?: ScheduleAvailabilitySummary;
       };
     }>(`/attendance/status-summary?${query.toString()}`);
   },
+
+  locationName: (lat: number, lng: number) =>
+    api.get<{ success: boolean; data: ReverseGeocodeResult | null }>(
+      `/attendance/location-name?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`,
+    ),
 };
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1258,6 +1314,9 @@ export interface AppSettings {
 
   // Toleransi Pulang Cepat & Lembur
   enable_gps_validation?: "0" | "1";
+  gps_geofence_mode?: "strict" | "tolerant";
+  gps_max_accuracy_meters?: string;
+  gps_max_age_seconds?: string;
   early_checkout_grace_minutes?: string;
   overtime_grace_minutes?: string;
   checkin_tolerance_minutes?: string;
