@@ -3,6 +3,7 @@ import {
   Search,
   Calendar,
   ChevronDown,
+  ChevronUp,
   Eye,
   X,
   Filter,
@@ -98,6 +99,9 @@ export function HistoryTab() {
     useState<ScheduleAvailabilitySummary | null>(null);
   const [selectedShift, setSelectedShift] =
     useState<ScheduleAvailabilityItem | null>(null);
+  const [scheduleExpanded, setScheduleExpanded] = useState(false);
+  const [scheduleShowAll, setScheduleShowAll] = useState(false);
+  const [scheduleSearch, setScheduleSearch] = useState("");
 
   // Load departments on mount
   useEffect(() => {
@@ -129,6 +133,7 @@ export function HistoryTab() {
   // Reset selected shift when date scope or department changes
   useEffect(() => {
     setSelectedShift(null);
+    setScheduleSearch("");
   }, [viewMode, date, dateFrom, dateTo, departmentId]);
 
   // Reset page when other filters change
@@ -367,20 +372,42 @@ export function HistoryTab() {
       {/* Summary Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
-          { label: "Total Hadir", value: summary.hadir, color: "#16A34A" },
-          { label: "Terlambat", value: summary.terlambat, color: "#D97706" },
+          {
+            label: "Hadir Lengkap",
+            sub: "Tepat waktu & pulang",
+            value: summary.hadir,
+            color: "#16A34A",
+          },
+          {
+            label: "Terlambat",
+            sub: "Sudah masuk (telat)",
+            value: summary.terlambat,
+            color: "#D97706",
+          },
           {
             label: "Tidak Lengkap",
+            sub: "Masuk, blm pulang",
             value: summary.tidak_lengkap || 0,
             color: "#4B5563",
           },
           {
             label: "Belum Hadir",
+            sub: "Terjadwal, blm masuk",
             value: summary.belum_hadir || 0,
             color: "#2563EB",
           },
-          { label: "Alpha", value: summary.alpha, color: "#DC2626" },
-          { label: "Cuti/Izin/Sakit", value: summary.cuti, color: "#7C3AED" },
+          {
+            label: "Alpha",
+            sub: "Lewat batas absen",
+            value: summary.alpha,
+            color: "#DC2626",
+          },
+          {
+            label: "Cuti/Izin/Sakit",
+            sub: "Disetujui (termasuk libur)",
+            value: summary.cuti,
+            color: "#7C3AED",
+          },
         ].map((s, i) => {
           const active = isCardActive(i);
           return (
@@ -395,142 +422,265 @@ export function HistoryTab() {
               style={{ borderLeft: `4px solid ${s.color}` }}
             >
               <p className="text-[22px] font-bold text-black">{s.value}</p>
-              <p className="text-[11px] text-gray-400 mt-0.5">{s.label}</p>
+              <p className="text-[11px] font-medium text-gray-600 mt-0.5">
+                {s.label}
+              </p>
+              <p className="text-[9.5px] text-gray-400 mt-0.5 leading-tight">
+                {s.sub}
+              </p>
             </div>
           );
         })}
       </div>
 
-      {/* Jadwal Tersedia & Kapasitas Absensi */}
-      {scheduleSummary && (
-        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-green-50 text-[#16A34A] flex items-center justify-center flex-shrink-0">
-                <Users size={15} />
+      {/* Jadwal Tersedia & Kapasitas Absensi (Bisa Diperkecil / Diperbesar) */}
+      {scheduleSummary && (() => {
+        const checkedInTotal =
+          summary.hadir + summary.terlambat + (summary.tidak_lengkap || 0);
+        const scheduledLeaveCount =
+          scheduleSummary.cuti_terjadwal ??
+          Math.max(0, scheduleSummary.terjadwal - scheduleSummary.bisa_absen);
+        const offDayLeaveCount = Math.max(0, summary.cuti - scheduledLeaveCount);
+        const searchTerm = scheduleSearch.trim().toLowerCase();
+        const filteredSchedules = searchTerm
+          ? scheduleSummary.schedules.filter((s) => {
+              const timeStr =
+                s.start_time && s.end_time
+                  ? `${s.start_time.substring(0, 5)} ${s.end_time.substring(0, 5)}`
+                  : "";
+              return (
+                s.name.toLowerCase().includes(searchTerm) ||
+                timeStr.includes(searchTerm)
+              );
+            })
+          : scheduleSummary.schedules;
+
+        return (
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <div className="w-8 h-8 rounded-xl bg-green-50 text-[#16A34A] flex items-center justify-center flex-shrink-0 mt-0.5">
+                  <Users size={15} />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-[13px] font-bold text-gray-900">
+                      {scheduleSummary.mode === "daily"
+                        ? `Jadwal Tersedia (${formatDate(scheduleSummary.date || date)})`
+                        : "Ringkasan Jadwal Shift (Rentang Tanggal)"}
+                    </h3>
+                    {selectedShift && (
+                      <span className="px-2 py-0.5 rounded-full bg-green-50 text-[#15803D] border border-green-200 text-[10.5px] font-semibold">
+                        Shift: {selectedShift.name}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-gray-500 mt-0.5">
+                    {scheduleSummary.mode === "daily"
+                      ? `${scheduleSummary.schedule_count} jadwal aktif · ${scheduleSummary.terjadwal} terjadwal (${scheduleSummary.bisa_absen} bisa absen${scheduledLeaveCount > 0 ? `, ${scheduledLeaveCount} cuti` : ""}) dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`
+                      : `${scheduleSummary.schedule_count} jadwal shift aktif · ${scheduleSummary.terjadwal} pegawai memiliki riwayat absen/izin dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`}
+                  </p>
+                  {scheduleSummary.mode === "daily" && (
+                    <p className="text-[10.5px] text-gray-400 mt-0.5">
+                      Rincian {scheduleSummary.bisa_absen} bisa absen:{" "}
+                      <span className="font-semibold text-gray-600">
+                        {checkedInTotal} Sudah Masuk
+                      </span>{" "}
+                      ({summary.hadir} Hadir + {summary.terlambat} Terlambat +{" "}
+                      {summary.tidak_lengkap || 0} Tdk Lengkap) +{" "}
+                      {summary.belum_hadir || 0} Belum Hadir + {summary.alpha}{" "}
+                      Alpha
+                      {offDayLeaveCount > 0 &&
+                        ` · (+${offDayLeaveCount} cuti di hari libur/off)`}
+                    </p>
+                  )}
+                </div>
               </div>
-              <div>
-                <h3 className="text-[13px] font-bold text-gray-900">
-                  {scheduleSummary.mode === "daily"
-                    ? `Jadwal Tersedia (${formatDate(scheduleSummary.date || date)})`
-                    : "Ringkasan Jadwal Shift (Rentang Tanggal)"}
-                </h3>
-                <p className="text-[11px] text-gray-400">
-                  {scheduleSummary.mode === "daily"
-                    ? `${scheduleSummary.schedule_count} jadwal aktif · ${scheduleSummary.terjadwal} orang terjadwal (${scheduleSummary.bisa_absen} siap absen) dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`
-                    : `${scheduleSummary.schedule_count} jadwal shift aktif · ${scheduleSummary.terjadwal} pegawai memiliki riwayat absen/izin dari ${scheduleSummary.total_pegawai_aktif} pegawai aktif`}
-                </p>
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-              <span className="px-2.5 py-1 rounded-full bg-green-50 text-[#15803D] border border-green-100">
-                {scheduleSummary.schedule_count} Jadwal
-              </span>
-              <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">
-                {scheduleSummary.bisa_absen}{" "}
-                {scheduleSummary.mode === "daily" ? "Bisa Absen" : "Pegawai"}
-              </span>
-              {scheduleSummary.mode === "daily" &&
-                scheduleSummary.libur_atau_tanpa_jadwal > 0 && (
-                  <span className="px-2.5 py-1 rounded-full bg-gray-50 text-gray-600 border border-gray-200">
-                    {scheduleSummary.libur_atau_tanpa_jadwal} Libur / Tanpa Jadwal
-                  </span>
-                )}
-              {selectedShift && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedShift(null)}
-                  className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer flex items-center gap-1"
-                >
-                  <X size={11} /> Reset Filter Shift
-                </button>
-              )}
-            </div>
-          </div>
-
-          {scheduleSummary.schedules.length > 0 ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {scheduleSummary.schedules.map((sched) => {
-                const isSelected = selectedShift?.key === sched.key;
-                const timeRange =
-                  sched.start_time && sched.end_time
-                    ? `${sched.start_time.substring(0, 5)} – ${sched.end_time.substring(0, 5)}`
-                    : "Jam fleksibel";
-
-                return (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                <span className="px-2.5 py-1 rounded-full bg-green-50 text-[#15803D] border border-green-100">
+                  {scheduleSummary.schedule_count} Jadwal
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100">
+                  {scheduleSummary.bisa_absen}{" "}
+                  {scheduleSummary.mode === "daily" ? "Bisa Absen" : "Pegawai"}
+                </span>
+                {scheduleSummary.mode === "daily" &&
+                  scheduleSummary.libur_atau_tanpa_jadwal > 0 && (
+                    <span className="px-2.5 py-1 rounded-full bg-gray-50 text-gray-600 border border-gray-200">
+                      {scheduleSummary.libur_atau_tanpa_jadwal} Libur / Tanpa
+                      Jadwal
+                    </span>
+                  )}
+                {selectedShift && (
                   <button
-                    key={sched.key}
                     type="button"
-                    onClick={() =>
-                      setSelectedShift(isSelected ? null : sched)
-                    }
-                    className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
-                      isSelected
-                        ? "bg-green-50 border-[#16A34A] ring-2 ring-[#16A34A]/15 shadow-xs"
-                        : "bg-gray-50/70 border-gray-100 hover:bg-gray-100/70"
-                    }`}
+                    onClick={() => setSelectedShift(null)}
+                    className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer flex items-center gap-1"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-[12.5px] font-bold text-gray-900 truncate">
-                          {sched.name}
-                        </p>
-                        <p className="text-[10.5px] text-gray-500 font-mono flex items-center gap-1 mt-0.5">
-                          <Clock size={10} className="text-gray-400" />
-                          {timeRange}
-                          {sched.shift_type === "dinas_luar" && (
-                            <span className="ml-1 font-sans text-[9.5px] font-bold text-purple-700 bg-purple-100 px-1.5 py-0.2 rounded">
-                              Dinas Luar
-                            </span>
-                          )}
-                        </p>
-                      </div>
-                      <div className="text-right flex-shrink-0">
-                        <span className="text-[14px] font-extrabold text-[#16A34A]">
-                          {sched.scheduled_employees}
-                        </span>
-                        <span className="text-[10px] text-gray-500 block leading-none">
-                          {scheduleSummary.mode === "daily"
-                            ? "orang"
-                            : "pegawai"}
-                        </span>
-                      </div>
-                    </div>
-
-                    {scheduleSummary.mode === "daily" && (
-                      <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-gray-200/60 text-[10px] font-semibold">
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-100/70 text-emerald-800">
-                          Absen: {sched.checked_in}
-                        </span>
-                        {sched.belum_hadir > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-blue-100/80 text-blue-800">
-                            Belum: {sched.belum_hadir}
-                          </span>
-                        )}
-                        {sched.cuti > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-purple-100/80 text-purple-800">
-                            Cuti/Izin: {sched.cuti}
-                          </span>
-                        )}
-                        {sched.alpha > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-red-100/80 text-red-700">
-                            Alpha: {sched.alpha}
-                          </span>
-                        )}
-                      </div>
+                    <X size={11} /> Reset Filter Shift
+                  </button>
+                )}
+                {scheduleSummary.schedules.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setScheduleExpanded((prev) => !prev)}
+                    aria-expanded={scheduleExpanded}
+                    className="px-2.5 py-1 rounded-full bg-white text-gray-700 border border-gray-200 hover:bg-gray-50 hover:border-gray-300 transition-colors cursor-pointer flex items-center gap-1 shadow-xs"
+                  >
+                    {scheduleExpanded ? (
+                      <>
+                        <ChevronUp size={13} /> Perkecil
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={13} /> Perbesar (
+                        {scheduleSummary.schedule_count})
+                      </>
                     )}
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
-          ) : (
-            <div className="text-center py-3 px-4 rounded-xl bg-gray-50 border border-dashed border-gray-200 text-[11.5px] text-gray-400">
-              Tidak ada jadwal shift aktif yang ditugaskan untuk tanggal dan filter yang dipilih.
-            </div>
-          )}
-        </div>
-      )}
+
+            {scheduleExpanded && (
+              <div className="space-y-2.5 pt-2 border-t border-gray-100">
+                {scheduleSummary.schedules.length > 6 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative flex-1 min-w-[200px] max-w-sm">
+                      <Search
+                        size={13}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"
+                      />
+                      <input
+                        type="text"
+                        value={scheduleSearch}
+                        onChange={(e) => setScheduleSearch(e.target.value)}
+                        placeholder="Cari nama shift atau jam (mis. Pagi, 08:00)..."
+                        className="w-full pl-8 pr-7 py-1.5 text-[11.5px] bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:bg-white focus:border-[#16A34A]"
+                      />
+                      {scheduleSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setScheduleSearch("")}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[11px] text-gray-500">
+                      <span>
+                        Menampilkan {filteredSchedules.length} dari{" "}
+                        {scheduleSummary.schedules.length} jadwal
+                      </span>
+                      {filteredSchedules.length > 9 && (
+                        <button
+                          type="button"
+                          onClick={() => setScheduleShowAll((prev) => !prev)}
+                          className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold transition-colors cursor-pointer"
+                        >
+                          {scheduleShowAll ? "Mode Scroll" : "Tampilkan Semua"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {filteredSchedules.length > 0 ? (
+                  <div
+                    className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 ${
+                      !scheduleShowAll && filteredSchedules.length > 9
+                        ? "max-h-[340px] overflow-y-auto pr-1"
+                        : ""
+                    }`}
+                  >
+                    {filteredSchedules.map((sched) => {
+                      const isSelected = selectedShift?.key === sched.key;
+                      const timeRange =
+                        sched.start_time && sched.end_time
+                          ? `${sched.start_time.substring(0, 5)} – ${sched.end_time.substring(0, 5)}`
+                          : "Jam fleksibel";
+
+                      return (
+                        <button
+                          key={sched.key}
+                          type="button"
+                          onClick={() =>
+                            setSelectedShift(isSelected ? null : sched)
+                          }
+                          className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                            isSelected
+                              ? "bg-green-50 border-[#16A34A] ring-2 ring-[#16A34A]/15 shadow-xs"
+                              : "bg-gray-50/70 border-gray-100 hover:bg-gray-100/70"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-[12.5px] font-bold text-gray-900 truncate">
+                                {sched.name}
+                              </p>
+                              <p className="text-[10.5px] text-gray-500 font-mono flex items-center gap-1 mt-0.5">
+                                <Clock size={10} className="text-gray-400" />
+                                {timeRange}
+                                {sched.shift_type === "dinas_luar" && (
+                                  <span className="ml-1 font-sans text-[9.5px] font-bold text-purple-700 bg-purple-100 px-1.5 py-0.2 rounded">
+                                    Dinas Luar
+                                  </span>
+                                )}
+                              </p>
+                            </div>
+                            <div className="text-right flex-shrink-0">
+                              <span className="text-[14px] font-extrabold text-[#16A34A]">
+                                {sched.scheduled_employees}
+                              </span>
+                              <span className="text-[10px] text-gray-500 block leading-none">
+                                {scheduleSummary.mode === "daily"
+                                  ? "orang"
+                                  : "pegawai"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {scheduleSummary.mode === "daily" && (
+                            <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-gray-200/60 text-[10px] font-semibold">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100/70 text-emerald-800">
+                                Absen: {sched.checked_in}
+                              </span>
+                              {sched.belum_hadir > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-100/80 text-blue-800">
+                                  Belum: {sched.belum_hadir}
+                                </span>
+                              )}
+                              {sched.cuti > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-purple-100/80 text-purple-800">
+                                  Cuti/Izin: {sched.cuti}
+                                </span>
+                              )}
+                              {sched.alpha > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-100/80 text-red-700">
+                                  Alpha: {sched.alpha}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-center py-3 px-4 rounded-xl bg-gray-50 border border-dashed border-gray-200 text-[11.5px] text-gray-400">
+                    {scheduleSearch
+                      ? `Tidak ada jadwal shift yang cocok dengan "${scheduleSearch}".`
+                      : "Tidak ada jadwal shift aktif yang ditugaskan untuk tanggal dan filter yang dipilih."}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Date Toggle and Picker */}
       <div className="flex flex-wrap gap-3 items-center justify-between">

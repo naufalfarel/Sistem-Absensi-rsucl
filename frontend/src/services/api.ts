@@ -593,6 +593,7 @@ export interface ScheduleAvailabilitySummary {
   date_to?: string | null;
   total_pegawai_aktif: number;
   terjadwal: number;
+  cuti_terjadwal?: number;
   bisa_absen: number;
   libur_atau_tanpa_jadwal: number;
   schedule_count: number;

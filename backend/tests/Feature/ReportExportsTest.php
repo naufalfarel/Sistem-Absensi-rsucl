@@ -604,6 +604,7 @@ class ReportExportsTest extends TestCase
                     'mode' => 'daily',
                     'total_pegawai_aktif' => 5,
                     'terjadwal' => 4,
+                    'cuti_terjadwal' => 1,
                     'bisa_absen' => 3,
                     'libur_atau_tanpa_jadwal' => 1,
                     'schedule_count' => 3,

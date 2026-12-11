@@ -2095,6 +2095,7 @@ class AttendanceController extends Controller
             'date_to' => $isRangeMode ? $dateTo : null,
             'total_pegawai_aktif' => $employees->count(),
             'terjadwal' => $terjadwalDaily,
+            'cuti_terjadwal' => $isRangeMode ? 0 : $cutiDaily,
             'bisa_absen' => $isRangeMode ? $terjadwalDaily : max(0, $terjadwalDaily - $cutiDaily),
             'libur_atau_tanpa_jadwal' => $isRangeMode ? max(0, $employees->count() - $terjadwalDaily) : $liburOrUnscheduledDaily,
             'schedule_count' => count($scheduleItems),
