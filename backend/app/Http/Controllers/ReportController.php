@@ -10,6 +10,7 @@ use App\Exports\VehicleExport;
 use App\Exports\SocialMediaExport;
 use App\Exports\FaskesExport;
 use App\Exports\EmployeeExport;
+use App\Exports\EmployeePhotoExport;
 use App\Services\AbsenceReconciliationService;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Http\Request;
@@ -554,6 +555,27 @@ class ReportController extends Controller
             new EmployeeExport($validated['department_id'] ?? null),
             'Data_Induk_Pegawai_dan_NIP_RSUCL.xlsx',
         );
+    }
+
+    /**
+     * GET /api/reports/employee-photos/export
+     *
+     * Mengekspor rekap foto profil pegawai aktif & PJ Bagian terpisah per tab/sheet unit kerja.
+     */
+    public function exportEmployeePhotos(Request $request)
+    {
+        $validated = $request->validate([
+            'department_id' => 'nullable|integer|exists:departments,id',
+        ]);
+
+        $departmentId = isset($validated['department_id']) ? (int) $validated['department_id'] : null;
+        $export = new EmployeePhotoExport($departmentId);
+
+        try {
+            return Excel::download($export, 'Rekap_Foto_Pegawai_RSUCL.xlsx');
+        } finally {
+            $export->cleanupTempFiles();
+        }
     }
 
     /**

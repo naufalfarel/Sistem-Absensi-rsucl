@@ -19,6 +19,7 @@ import {
   Eye,
   DollarSign,
   Search,
+  Camera,
 } from "lucide-react";
 import {
   BarChart,
@@ -586,6 +587,27 @@ export function ReportsTab() {
     } catch (err: any) {
       console.error(err);
       alert(err.message || "Terjadi kesalahan saat mengekspor data pegawai.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportEmployeePhotos = async () => {
+    setExporting(true);
+    try {
+      const params = new URLSearchParams();
+      if (selectedDepartment !== "all") {
+        params.set("department_id", selectedDepartment);
+      }
+      const query = params.toString() ? `?${params.toString()}` : "";
+      await reportApi.downloadExport(
+        `/reports/employee-photos/export${query}`,
+        "Rekap_Foto_Pegawai_RSUCL.xlsx",
+        "Gagal mengekspor rekap foto pegawai.",
+      );
+    } catch (err: any) {
+      console.error(err);
+      alert(err.message || "Terjadi kesalahan saat mengekspor rekap foto pegawai.");
     } finally {
       setExporting(false);
     }
@@ -2409,6 +2431,29 @@ export function ReportsTab() {
                 className="w-full flex items-center justify-center gap-1.5 px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <Download size={11} />Unduh Data Pegawai (Excel)
+              </button>
+            </div>
+          </div>
+
+          {/* Card 3B: Rekap Foto Pegawai per Unit Kerja */}
+          <div className="bg-emerald-50/35 rounded-xl border border-emerald-100 p-4 flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-lg bg-emerald-100 flex items-center justify-center flex-shrink-0">
+                <Camera size={13} className="text-emerald-700" />
+              </div>
+              <div>
+                <p className="text-[12px] font-bold text-gray-800">Rekap Foto Pegawai</p>
+                <p className="text-[10px] text-gray-400">Per tab unit kerja: nama, NIP, jabatan, PJ &amp; foto</p>
+              </div>
+            </div>
+            <div className="flex gap-2 mt-auto">
+              <button
+                id="btn-export-employee-photos-excel"
+                onClick={handleExportEmployeePhotos}
+                disabled={exporting}
+                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Download size={11} />Unduh Foto Pegawai (Excel)
               </button>
             </div>
           </div>
