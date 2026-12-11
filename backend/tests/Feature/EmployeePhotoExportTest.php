@@ -40,6 +40,7 @@ class EmployeePhotoExportTest extends TestCase
         Sanctum::actingAs($staff);
 
         $this->getJson('/api/reports/employee-photos/export')->assertForbidden();
+        $this->getJson('/api/reports/employee-photos/export-zip')->assertForbidden();
     }
 
     public function test_admin_can_export_multi_sheet_employee_photos_per_department_with_pj_and_positions(): void
@@ -236,5 +237,183 @@ class EmployeePhotoExportTest extends TestCase
         $tempDir = storage_path('app/temp_exports');
         $leftoverThumbs = is_dir($tempDir) ? glob($tempDir . DIRECTORY_SEPARATOR . 'emp_photo_*.jpg') : [];
         $this->assertEmpty($leftoverThumbs);
+    }
+
+    public function test_admin_can_download_id_card_zip_archive_with_full_res_photos_and_excel_index(): void
+    {
+        Storage::fake('public');
+
+        $admin = User::factory()->create(['name' => 'Admin HRD', 'role' => 'admin']);
+        $deptFarmasi = Department::create(['name' => 'Farmasi / Poli Rawat Jalan']);
+        $deptIgd = Department::create(['name' => 'IGD']);
+        $posKaru = Position::create(['name' => 'Kepala Ruangan']);
+        $posApoteker = Position::create(['name' => 'Apoteker']);
+        $posPerawat = Position::create(['name' => 'Perawat']);
+
+        Storage::disk('public')->put('profiles/pj_hd.jpg', $this->createFakeGdImageBytes('jpeg', 480, 600));
+        Storage::disk('public')->put('profiles/staff_hd.png', $this->createFakeGdImageBytes('png', 480, 600));
+        Storage::disk('public')->put('profiles/staff_hd.webp', $this->createFakeGdImageBytes('webp', 480, 600));
+
+        $pjUser = User::factory()->create([
+            'name' => 'Fauzan PJ',
+            'role' => 'pj_bagian',
+            'pj_bagian_department_id' => $deptFarmasi->id,
+            'profile_picture' => '/storage/profiles/pj_hd.jpg',
+        ]);
+        $pjUser->pjDepartments()->attach([$deptFarmasi->id, $deptIgd->id]);
+        Employee::create([
+            'user_id' => $pjUser->id,
+            'department_id' => $deptFarmasi->id,
+            'position_id' => $posKaru->id,
+            'nik_ktp' => '1171010101010201',
+            'nip' => '010120001',
+            'status' => 'active',
+        ]);
+
+        $staffPngUser = User::factory()->create([
+            'name' => 'Ani Apoteker',
+            'role' => 'employee',
+            'profile_picture' => '/storage/profiles/staff_hd.png',
+        ]);
+        Employee::create([
+            'user_id' => $staffPngUser->id,
+            'department_id' => $deptFarmasi->id,
+            'position_id' => $posApoteker->id,
+            'nik_ktp' => '1171010101010202',
+            'nip' => '020124001',
+            'status' => 'active',
+        ]);
+
+        $staffWebpUser = User::factory()->create([
+            'name' => 'Citra Perawat WebP',
+            'role' => 'employee',
+            'profile_picture' => '/storage/profiles/staff_hd.webp',
+        ]);
+        Employee::create([
+            'user_id' => $staffWebpUser->id,
+            'department_id' => $deptIgd->id,
+            'position_id' => $posPerawat->id,
+            'nik_ktp' => '1171010101010203',
+            'nip' => '010224010',
+            'status' => 'active',
+        ]);
+
+        $noPhotoUser = User::factory()->create([
+            'name' => 'Budi Belum Ada Foto',
+            'role' => 'employee',
+            'profile_picture' => null,
+        ]);
+        Employee::create([
+            'user_id' => $noPhotoUser->id,
+            'department_id' => $deptIgd->id,
+            'position_id' => $posPerawat->id,
+            'nik_ktp' => '1171010101010204',
+            'nip' => '010224011',
+            'status' => 'active',
+        ]);
+
+        // Pegawai nonaktif tidak boleh ikut masuk arsip ZIP
+        $inactiveUser = User::factory()->create([
+            'name' => 'Resign Pegawai',
+            'role' => 'employee',
+            'profile_picture' => '/storage/profiles/staff_hd.png',
+        ]);
+        Employee::create([
+            'user_id' => $inactiveUser->id,
+            'department_id' => $deptIgd->id,
+            'position_id' => $posPerawat->id,
+            'nik_ktp' => '1171010101010205',
+            'nip' => '010224099',
+            'status' => 'inactive',
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        $res = $this->get('/api/reports/employee-photos/export-zip');
+        $res->assertOk();
+        $this->assertStringContainsString(
+            'Foto_ID_Card_Pegawai_RSUCL.zip',
+            (string) $res->headers->get('content-disposition'),
+        );
+
+        $zipPath = $res->getFile()->getPathname();
+        $zip = new \ZipArchive();
+        $this->assertTrue($zip->open($zipPath) === true);
+
+        $entries = [];
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $entries[] = $zip->getNameIndex($i);
+        }
+
+        // Pastikan file indeks Excel dan seluruh foto asli beresolusi penuh (480x600) ada di folder unit masing-masing
+        $this->assertContains('Data_Indeks_Cetak_ID_Card.xlsx', $entries);
+        $this->assertContains('Farmasi - Poli Rawat Jalan/PJ - 010120001 - Fauzan PJ - Kepala Ruangan.jpg', $entries);
+        $this->assertContains('Farmasi - Poli Rawat Jalan/020124001 - Ani Apoteker - Apoteker.png', $entries);
+        $this->assertContains('IGD/PJ - 010120001 - Fauzan PJ - Kepala Ruangan.jpg', $entries);
+        // WebP dikonversi menjadi JPG beresolusi penuh agar kompatibel di CorelDraw/Photoshop
+        $this->assertContains('IGD/010224010 - Citra Perawat WebP - Perawat.jpg', $entries);
+
+        // Pastikan pegawai nonaktif tidak ikut
+        foreach ($entries as $entry) {
+            $this->assertStringNotContainsString('Resign Pegawai', $entry);
+        }
+
+        // Verifikasi resolusi foto tetap asli HD (480x600), bukan diperkecil menjadi 120px
+        $aniPngBytes = $zip->getFromName('Farmasi - Poli Rawat Jalan/020124001 - Ani Apoteker - Apoteker.png');
+        $aniInfo = getimagesizefromstring((string) $aniPngBytes);
+        $this->assertSame(480, $aniInfo[0]);
+        $this->assertSame(600, $aniInfo[1]);
+
+        $citraJpgBytes = $zip->getFromName('IGD/010224010 - Citra Perawat WebP - Perawat.jpg');
+        $citraInfo = getimagesizefromstring((string) $citraJpgBytes);
+        $this->assertSame(480, $citraInfo[0]);
+        $this->assertSame(600, $citraInfo[1]);
+
+        // Verifikasi isi Data_Indeks_Cetak_ID_Card.xlsx di dalam ZIP
+        $indexBinary = $zip->getFromName('Data_Indeks_Cetak_ID_Card.xlsx');
+        $indexTempPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'idx_' . uniqid() . '.xlsx';
+        file_put_contents($indexTempPath, $indexBinary);
+
+        try {
+            $indexBook = IOFactory::load($indexTempPath);
+            $sheet = $indexBook->getActiveSheet();
+
+            // Baris 7: Fauzan PJ (Farmasi), Baris 8: Ani Apoteker (NIP 020124001 tetap string)
+            $this->assertSame('020124001', (string) $sheet->getCell('F8')->getValue());
+            $this->assertSame('Farmasi - Poli Rawat Jalan/020124001 - Ani Apoteker - Apoteker.png', (string) $sheet->getCell('D8')->getValue());
+            $this->assertSame('Siap Cetak', (string) $sheet->getCell('J8')->getValue());
+
+            // Baris 10: Budi Belum Ada Foto di IGD
+            $this->assertSame('Budi Belum Ada Foto', (string) $sheet->getCell('E10')->getValue());
+            $this->assertSame('Belum Ada Foto', (string) $sheet->getCell('J10')->getValue());
+        } finally {
+            @unlink($indexTempPath);
+            $zip->close();
+            @unlink($zipPath);
+        }
+
+        // Uji filter 1 unit kerja (IGD saja)
+        $filteredRes = $this->get('/api/reports/employee-photos/export-zip?department_id=' . $deptIgd->id);
+        $filteredRes->assertOk();
+        $filteredZipPath = $filteredRes->getFile()->getPathname();
+        $filteredZip = new \ZipArchive();
+        $this->assertTrue($filteredZip->open($filteredZipPath) === true);
+
+        $filteredEntries = [];
+        for ($i = 0; $i < $filteredZip->numFiles; $i++) {
+            $filteredEntries[] = $filteredZip->getNameIndex($i);
+        }
+        $filteredZip->close();
+        @unlink($filteredZipPath);
+
+        $this->assertContains('IGD/010224010 - Citra Perawat WebP - Perawat.jpg', $filteredEntries);
+        foreach ($filteredEntries as $entry) {
+            $this->assertStringNotContainsString('Ani Apoteker', $entry);
+        }
+
+        // Pastikan file konversi sementara di temp_exports sudah dibersihkan
+        $tempDir = storage_path('app/temp_exports');
+        $leftoverPrintFiles = is_dir($tempDir) ? glob($tempDir . DIRECTORY_SEPARATOR . 'print_photo_*.jpg') : [];
+        $this->assertEmpty($leftoverPrintFiles);
     }
 }

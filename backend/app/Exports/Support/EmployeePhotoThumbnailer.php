@@ -17,6 +17,9 @@ class EmployeePhotoThumbnailer
     /** @var array<string, ?array{path: string, width: int, height: int}> */
     private array $thumbnailCache = [];
 
+    /** @var array<string, ?array{path: string, ext: string}> */
+    private array $printCache = [];
+
     /**
      * Mencari lokasi file gambar asli di public storage (baik produksi maupun fake disk test).
      */
@@ -129,6 +132,90 @@ class EmployeePhotoThumbnailer
     }
 
     /**
+     * Menyiapkan foto resolusi penuh siap cetak ID Card (CorelDraw / Photoshop / Canva / percetakan).
+     * - PNG atau JPEG dengan orientasi normal dikembalikan langsung tanpa penurunan kualitas.
+     * - WEBP / GIF / BMP atau JPEG dengan rotasi EXIF diproses ulang pada kualitas 95% (full resolution).
+     *
+     * @return ?array{path: string, ext: string}
+     */
+    public function preparePrintReadyFile(?string $storedProfilePicture): ?array
+    {
+        $sourcePath = $this->resolveSourcePath($storedProfilePicture);
+        if (!$sourcePath) {
+            return null;
+        }
+
+        if (array_key_exists($sourcePath, $this->printCache)) {
+            return $this->printCache[$sourcePath];
+        }
+
+        $imageInfo = @getimagesize($sourcePath);
+        if (!$imageInfo || empty($imageInfo[0]) || empty($imageInfo[1])) {
+            return $this->printCache[$sourcePath] = null;
+        }
+
+        $imageType = $imageInfo[2];
+
+        if ($imageType === IMAGETYPE_PNG) {
+            return $this->printCache[$sourcePath] = ['path' => $sourcePath, 'ext' => 'png'];
+        }
+
+        $needsExifRotation = false;
+        if ($imageType === IMAGETYPE_JPEG && function_exists('exif_read_data')) {
+            $exif = @exif_read_data($sourcePath);
+            $orientation = (int) ($exif['Orientation'] ?? 1);
+            $needsExifRotation = in_array($orientation, [3, 6, 8], true);
+        }
+
+        if ($imageType === IMAGETYPE_JPEG && !$needsExifRotation) {
+            return $this->printCache[$sourcePath] = ['path' => $sourcePath, 'ext' => 'jpg'];
+        }
+
+        // Konversi WEBP/GIF/BMP atau JPEG miring EXIF ke JPEG beresolusi penuh (95%) agar kompatibel di semua software cetak
+        $sourceImg = $this->createImageResource($sourcePath, $imageType);
+        if (!$sourceImg) {
+            return $this->printCache[$sourcePath] = null;
+        }
+
+        if ($imageType === IMAGETYPE_JPEG && $needsExifRotation) {
+            $sourceImg = $this->applyExifOrientation($sourceImg, $sourcePath);
+        }
+
+        $w = imagesx($sourceImg);
+        $h = imagesy($sourceImg);
+        $canvas = imagecreatetruecolor($w, $h);
+        if (!$canvas) {
+            imagedestroy($sourceImg);
+            return $this->printCache[$sourcePath] = null;
+        }
+
+        $white = imagecolorallocate($canvas, 255, 255, 255);
+        imagefill($canvas, 0, 0, $white);
+        imagecopy($canvas, $sourceImg, 0, 0, 0, 0, $w, $h);
+        imagedestroy($sourceImg);
+
+        $tempDir = storage_path('app/temp_exports');
+        if (!is_dir($tempDir)) {
+            @mkdir($tempDir, 0755, true);
+        }
+
+        $outPath = $tempDir . DIRECTORY_SEPARATOR . 'print_photo_' . uniqid('', true) . '.jpg';
+        $saved = @imagejpeg($canvas, $outPath, 95);
+        imagedestroy($canvas);
+
+        if (!$saved || !is_file($outPath)) {
+            return $this->printCache[$sourcePath] = null;
+        }
+
+        $this->tempFiles[] = $outPath;
+
+        return $this->printCache[$sourcePath] = [
+            'path' => $outPath,
+            'ext'  => 'jpg',
+        ];
+    }
+
+    /**
      * Menghapus seluruh file thumbnail sementara dari disk.
      */
     public function cleanup(): void
@@ -140,6 +227,7 @@ class EmployeePhotoThumbnailer
         }
         $this->tempFiles = [];
         $this->thumbnailCache = [];
+        $this->printCache = [];
     }
 
     private function createImageResource(string $path, int $imageType): ?\GdImage

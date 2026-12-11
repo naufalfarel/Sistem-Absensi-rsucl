@@ -20,6 +20,7 @@ import {
   DollarSign,
   Search,
   Camera,
+  Archive,
 } from "lucide-react";
 import {
   BarChart,
@@ -571,7 +572,11 @@ export function ReportsTab() {
     }
   };
 
-  const handleExportEmployees = async () => {
+  const downloadDepartmentFilteredExport = async (
+    endpoint: string,
+    filename: string,
+    errorMessage: string,
+  ) => {
     setExporting(true);
     try {
       const params = new URLSearchParams();
@@ -579,39 +584,35 @@ export function ReportsTab() {
         params.set("department_id", selectedDepartment);
       }
       const query = params.toString() ? `?${params.toString()}` : "";
-      await reportApi.downloadExport(
-        `/reports/employees/export${query}`,
-        "Data_Induk_Pegawai_dan_NIP_RSUCL.xlsx",
-        "Gagal mengekspor data induk pegawai dan NIP.",
-      );
+      await reportApi.downloadExport(`${endpoint}${query}`, filename, errorMessage);
     } catch (err: any) {
       console.error(err);
-      alert(err.message || "Terjadi kesalahan saat mengekspor data pegawai.");
+      alert(err.message || errorMessage);
     } finally {
       setExporting(false);
     }
   };
 
-  const handleExportEmployeePhotos = async () => {
-    setExporting(true);
-    try {
-      const params = new URLSearchParams();
-      if (selectedDepartment !== "all") {
-        params.set("department_id", selectedDepartment);
-      }
-      const query = params.toString() ? `?${params.toString()}` : "";
-      await reportApi.downloadExport(
-        `/reports/employee-photos/export${query}`,
-        "Rekap_Foto_Pegawai_RSUCL.xlsx",
-        "Gagal mengekspor rekap foto pegawai.",
-      );
-    } catch (err: any) {
-      console.error(err);
-      alert(err.message || "Terjadi kesalahan saat mengekspor rekap foto pegawai.");
-    } finally {
-      setExporting(false);
-    }
-  };
+  const handleExportEmployees = () =>
+    downloadDepartmentFilteredExport(
+      "/reports/employees/export",
+      "Data_Induk_Pegawai_dan_NIP_RSUCL.xlsx",
+      "Gagal mengekspor data induk pegawai dan NIP.",
+    );
+
+  const handleExportEmployeePhotos = () =>
+    downloadDepartmentFilteredExport(
+      "/reports/employee-photos/export",
+      "Rekap_Foto_Pegawai_RSUCL.xlsx",
+      "Gagal mengekspor rekap foto pegawai.",
+    );
+
+  const handleExportEmployeePhotoZip = () =>
+    downloadDepartmentFilteredExport(
+      "/reports/employee-photos/export-zip",
+      "Foto_ID_Card_Pegawai_RSUCL.zip",
+      "Gagal mengunduh arsip ZIP foto ID Card pegawai.",
+    );
 
   const handleExportVehicles = async () => {
     setExporting(true);
@@ -2435,7 +2436,7 @@ export function ReportsTab() {
             </div>
           </div>
 
-          {/* Card 3B: Rekap Foto Pegawai per Unit Kerja */}
+          {/* Card 3B: Rekap Foto Pegawai per Unit Kerja (Excel + ZIP Foto Asli ID Card) */}
           <div className="bg-emerald-50/35 rounded-xl border border-emerald-100 p-4 flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <div className="w-7 h-7 rounded-lg bg-emerald-100 flex items-center justify-center flex-shrink-0">
@@ -2443,7 +2444,7 @@ export function ReportsTab() {
               </div>
               <div>
                 <p className="text-[12px] font-bold text-gray-800">Rekap Foto Pegawai</p>
-                <p className="text-[10px] text-gray-400">Per tab unit kerja: nama, NIP, jabatan, PJ &amp; foto</p>
+                <p className="text-[10px] text-gray-400">Excel rekap &amp; arsip ZIP foto HD cetak ID Card</p>
               </div>
             </div>
             <div className="flex gap-2 mt-auto">
@@ -2451,9 +2452,19 @@ export function ReportsTab() {
                 id="btn-export-employee-photos-excel"
                 onClick={handleExportEmployeePhotos}
                 disabled={exporting}
-                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                title="Unduh rekap tabel + thumbnail foto per tab unit kerja"
+                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
-                <Download size={11} />Unduh Foto Pegawai (Excel)
+                <Download size={11} />Excel
+              </button>
+              <button
+                id="btn-export-employee-photos-zip"
+                onClick={handleExportEmployeePhotoZip}
+                disabled={exporting}
+                title="Unduh arsip ZIP foto resolusi asli per unit kerja + indeks cetak ID Card"
+                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <Archive size={11} />Foto (.ZIP)
               </button>
             </div>
           </div>

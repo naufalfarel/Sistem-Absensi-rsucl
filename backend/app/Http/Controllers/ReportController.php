@@ -11,6 +11,7 @@ use App\Exports\SocialMediaExport;
 use App\Exports\FaskesExport;
 use App\Exports\EmployeeExport;
 use App\Exports\EmployeePhotoExport;
+use App\Exports\EmployeePhotoZipArchive;
 use App\Services\AbsenceReconciliationService;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Http\Request;
@@ -576,6 +577,26 @@ class ReportController extends Controller
         } finally {
             $export->cleanupTempFiles();
         }
+    }
+
+    /**
+     * GET /api/reports/employee-photos/export-zip
+     *
+     * Mengekspor arsip ZIP foto profil resolusi penuh (terorganisir per folder unit kerja
+     * beserta file Excel indeks) untuk keperluan cetak ID Card.
+     */
+    public function exportEmployeePhotoZip(Request $request)
+    {
+        $validated = $request->validate([
+            'department_id' => 'nullable|integer|exists:departments,id',
+        ]);
+
+        $departmentId = isset($validated['department_id']) ? (int) $validated['department_id'] : null;
+        $zipPath = (new EmployeePhotoZipArchive)->build($departmentId);
+
+        return response()->download($zipPath, 'Foto_ID_Card_Pegawai_RSUCL.zip', [
+            'Content-Type' => 'application/zip',
+        ])->deleteFileAfterSend(true);
     }
 
     /**

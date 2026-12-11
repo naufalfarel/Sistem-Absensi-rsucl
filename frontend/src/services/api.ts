@@ -1206,13 +1206,18 @@ export const reportApi = {
       };
     }>(`/reports/lateness?${params.toString()}`);
   },
-  // Mengunduh file ekspor binary (Excel .xlsx) dari backend secara aman di local maupun VPS
-  downloadExport: (path: string, fallbackFilename: string, defaultErrorMsg: string) => {
+  // Mengunduh file ekspor binary (.xlsx / .zip) dari backend secara aman di local maupun VPS
+  downloadExport: (
+    path: string,
+    fallbackFilename: string,
+    defaultErrorMsg: string,
+    acceptHeader = "application/json, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/zip, */*",
+  ) => {
     return downloadProtectedFile(
       path,
       fallbackFilename,
       defaultErrorMsg,
-      "application/json, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      acceptHeader,
     );
   },
 };

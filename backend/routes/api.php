@@ -262,8 +262,9 @@ Route::middleware('auth:sanctum')->group(function () {
         // Mengekspor data plat nomor kendaraan seluruh pegawai ke file Excel (.xlsx)
         Route::get('/reports/vehicles/export', [ReportController::class, 'exportVehicles']);
         Route::get('/reports/employees/export', [ReportController::class, 'exportEmployees']);
-        // Mengekspor rekap foto profil pegawai aktif per unit kerja ke file Excel (.xlsx)
+        // Mengekspor rekap foto profil pegawai aktif per unit kerja ke file Excel (.xlsx) & ZIP foto asli
         Route::get('/reports/employee-photos/export', [ReportController::class, 'exportEmployeePhotos']);
+        Route::get('/reports/employee-photos/export-zip', [ReportController::class, 'exportEmployeePhotoZip']);
         // Mengekspor data media sosial seluruh pegawai ke file Excel (.xlsx)
         Route::get('/reports/social-media/export', [ReportController::class, 'exportSocialMedia']);
         // Mengekspor data fasilitas kesehatan seluruh pegawai ke file Excel (.xlsx)
