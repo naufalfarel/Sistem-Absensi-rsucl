@@ -88,6 +88,7 @@ export function HistoryTab() {
 
   // Summary counts
   const [summary, setSummary] = useState({
+    semua: 0,
     hadir: 0,
     terlambat: 0,
     alpha: 0,
@@ -175,15 +176,25 @@ export function HistoryTab() {
       ]);
 
       if (summaryRes.success) {
+        const d = summaryRes.data;
+        const computedSemua =
+          d.semua ??
+          d.hadir +
+            d.terlambat +
+            d.alpha +
+            (d.belum_hadir ?? 0) +
+            d.cuti +
+            d.tidak_lengkap;
         setSummary({
-          hadir: summaryRes.data.hadir,
-          terlambat: summaryRes.data.terlambat,
-          alpha: summaryRes.data.alpha,
-          belum_hadir: summaryRes.data.belum_hadir ?? 0,
-          cuti: summaryRes.data.cuti,
-          tidak_lengkap: summaryRes.data.tidak_lengkap,
+          semua: computedSemua,
+          hadir: d.hadir,
+          terlambat: d.terlambat,
+          alpha: d.alpha,
+          belum_hadir: d.belum_hadir ?? 0,
+          cuti: d.cuti,
+          tidak_lengkap: d.tidak_lengkap,
         });
-        setScheduleSummary(summaryRes.data.schedule_summary ?? null);
+        setScheduleSummary(d.schedule_summary ?? null);
       }
       if (recordsRes.success) {
         setRecords(recordsRes.data);
@@ -265,25 +276,39 @@ export function HistoryTab() {
     return `${start.getDate()} ${months[start.getMonth()]} – ${end.getDate()} ${months[end.getMonth()]} ${end.getFullYear()} · ${daysCount || 0} hari`;
   };
 
-  const handleCardClick = (cardIndex: number) => {
+  type SummaryCardKey =
+    | "all"
+    | "hadir"
+    | "telat"
+    | "tidak_lengkap"
+    | "belum_hadir"
+    | "alpha"
+    | "cuti";
+
+  const handleCardClick = (key: SummaryCardKey) => {
+    if (key === "all") {
+      setStatusFilter([]);
+      return;
+    }
+
     let nextFilter: string[] = [];
-    switch (cardIndex) {
-      case 0:
+    switch (key) {
+      case "hadir":
         nextFilter = ["hadir"];
         break;
-      case 1:
+      case "telat":
         nextFilter = ["telat"];
         break;
-      case 2:
+      case "tidak_lengkap":
         nextFilter = ["tidak_lengkap"];
         break;
-      case 3:
+      case "belum_hadir":
         nextFilter = ["belum_hadir"];
         break;
-      case 4:
+      case "alpha":
         nextFilter = ["alpha"];
         break;
-      case 5:
+      case "cuti":
         nextFilter = ["izin", "sakit", "cuti", "cuti_khusus"];
         break;
     }
@@ -296,24 +321,27 @@ export function HistoryTab() {
     }
   };
 
-  const isCardActive = (cardIndex: number) => {
+  const isCardActive = (key: SummaryCardKey) => {
+    if (key === "all") {
+      return statusFilter.length === 0;
+    }
     if (statusFilter.length === 0) return false;
-    switch (cardIndex) {
-      case 0:
+    switch (key) {
+      case "hadir":
         return statusFilter.includes("hadir") && statusFilter.length === 1;
-      case 1:
+      case "telat":
         return statusFilter.includes("telat") && statusFilter.length === 1;
-      case 2:
+      case "tidak_lengkap":
         return (
           statusFilter.includes("tidak_lengkap") && statusFilter.length === 1
         );
-      case 3:
+      case "belum_hadir":
         return (
           statusFilter.includes("belum_hadir") && statusFilter.length === 1
         );
-      case 4:
+      case "alpha":
         return statusFilter.includes("alpha") && statusFilter.length === 1;
-      case 5:
+      case "cuti":
         return (
           statusFilter.includes("cuti") &&
           statusFilter.includes("izin") &&
@@ -370,51 +398,72 @@ export function HistoryTab() {
       />
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        {[
-          {
-            label: "Hadir Lengkap",
-            sub: "Tepat waktu & pulang",
-            value: summary.hadir,
-            color: "#16A34A",
-          },
-          {
-            label: "Terlambat",
-            sub: "Sudah masuk (telat)",
-            value: summary.terlambat,
-            color: "#D97706",
-          },
-          {
-            label: "Tidak Lengkap",
-            sub: "Masuk, blm pulang",
-            value: summary.tidak_lengkap || 0,
-            color: "#4B5563",
-          },
-          {
-            label: "Belum Hadir",
-            sub: "Terjadwal, blm masuk",
-            value: summary.belum_hadir || 0,
-            color: "#2563EB",
-          },
-          {
-            label: "Alpha",
-            sub: "Lewat batas absen",
-            value: summary.alpha,
-            color: "#DC2626",
-          },
-          {
-            label: "Cuti/Izin/Sakit",
-            sub: "Disetujui (termasuk libur)",
-            value: summary.cuti,
-            color: "#7C3AED",
-          },
-        ].map((s, i) => {
-          const active = isCardActive(i);
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+        {(
+          [
+            {
+              key: "all",
+              label: "Total Terjadwal",
+              sub: "Gabungan kec. tanpa jadwal",
+              value: summary.semua,
+              color: "#0F766E",
+            },
+            {
+              key: "hadir",
+              label: "Hadir Lengkap",
+              sub: "Tepat waktu & pulang",
+              value: summary.hadir,
+              color: "#16A34A",
+            },
+            {
+              key: "telat",
+              label: "Terlambat",
+              sub: "Telat & sdh pulang",
+              value: summary.terlambat,
+              color: "#D97706",
+            },
+            {
+              key: "tidak_lengkap",
+              label: "Tidak Lengkap",
+              sub: "Masuk, blm pulang",
+              value: summary.tidak_lengkap || 0,
+              color: "#4B5563",
+            },
+            {
+              key: "belum_hadir",
+              label: "Belum Hadir",
+              sub: "Terjadwal, blm masuk",
+              value: summary.belum_hadir || 0,
+              color: "#2563EB",
+            },
+            {
+              key: "alpha",
+              label: "Alpha",
+              sub: "Lewat batas absen",
+              value: summary.alpha,
+              color: "#DC2626",
+            },
+            {
+              key: "cuti",
+              label: "Cuti/Izin/Sakit",
+              sub: "Disetujui (termasuk libur)",
+              value: summary.cuti,
+              color: "#7C3AED",
+            },
+          ] as Array<{
+            key: SummaryCardKey;
+            label: string;
+            sub: string;
+            value: number;
+            color: string;
+          }>
+        ).map((s) => {
+          const active = isCardActive(s.key);
           return (
             <div
-              key={i}
-              onClick={() => handleCardClick(i)}
-              className={`bg-white rounded-2xl border p-4 text-center cursor-pointer transition-all hover:shadow-md ${
+              key={s.key}
+              onClick={() => handleCardClick(s.key)}
+              className={`bg-white rounded-2xl border p-3.5 text-center cursor-pointer transition-all hover:shadow-md ${
                 active
                   ? "border-[#16A34A] shadow-md ring-2 ring-[#16A34A]/10 scale-[1.02]"
                   : "border-gray-100 shadow-sm"
@@ -486,12 +535,13 @@ export function HistoryTab() {
                       <span className="font-semibold text-gray-600">
                         {checkedInTotal} Sudah Masuk
                       </span>{" "}
-                      ({summary.hadir} Hadir + {summary.terlambat} Terlambat +{" "}
-                      {summary.tidak_lengkap || 0} Tdk Lengkap) +{" "}
+                      ({summary.hadir} Hadir Lengkap + {summary.terlambat}{" "}
+                      Terlambat + {summary.tidak_lengkap || 0} Tdk Lengkap) +{" "}
                       {summary.belum_hadir || 0} Belum Hadir + {summary.alpha}{" "}
                       Alpha
                       {offDayLeaveCount > 0 &&
                         ` · (+${offDayLeaveCount} cuti di hari libur/off)`}
+                      {` · Total gabungan: ${summary.semua}`}
                     </p>
                   )}
                 </div>
@@ -745,8 +795,8 @@ export function HistoryTab() {
             }}
             className="appearance-none pl-3 pr-8 py-2 border border-gray-100 rounded-xl text-[12px] bg-white shadow-sm focus:outline-none focus:border-[#16A34A] transition-all text-gray-600 font-semibold cursor-pointer"
           >
-            <option value="all">Semua Status</option>
-            <option value="hadir">Hadir</option>
+            <option value="all">Semua Status (Terjadwal)</option>
+            <option value="hadir">Hadir Lengkap</option>
             <option value="telat">Terlambat</option>
             <option value="tidak_lengkap">Tidak Lengkap</option>
             <option value="belum_hadir">Belum Hadir</option>
@@ -858,6 +908,27 @@ export function HistoryTab() {
                       bg: "#F3F4F6",
                     };
                   if (
+                    r.display_status === "tidak_lengkap" &&
+                    r.is_shift_ongoing
+                  ) {
+                    sc = {
+                      label:
+                        r.status === "telat"
+                          ? "Blm Pulang (Telat)"
+                          : "Belum Pulang",
+                      color: "#0369A1",
+                      bg: "#E0F2FE",
+                    };
+                  } else if (
+                    r.display_status === "tidak_lengkap" &&
+                    r.status === "telat"
+                  ) {
+                    sc = {
+                      label: "Tdk Lkp (Telat)",
+                      color: "#B45309",
+                      bg: "#FEF3C7",
+                    };
+                  } else if (
                     r.display_status !== "tidak_lengkap" &&
                     (r.status === "hadir" || r.status === "telat")
                   ) {

@@ -564,6 +564,7 @@ export interface AttendanceRecord {
   // Holiday Work
   is_holiday_work?: boolean;
   holiday?: string | null;
+  is_shift_ongoing?: boolean;
 
   row_type?: "daily" | "leave_period";
   start_date?: string;
@@ -876,6 +877,7 @@ export const attendanceApi = {
     return api.get<{
       success: boolean;
       data: {
+        semua?: number;
         hadir: number;
         terlambat: number;
         alpha: number;

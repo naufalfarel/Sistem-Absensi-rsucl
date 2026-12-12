@@ -540,11 +540,13 @@ class ReportExportsTest extends TestCase
         $emp3 = $mkEmp('Pegawai Tiga', $deptIgd);
         $emp4 = $mkEmp('Pegawai Empat', $deptIgd);
         $emp5 = $mkEmp('Pegawai Lima', $deptIgd);
+        $emp6 = $mkEmp('Pegawai Enam', $deptIgd);
 
         $emp1->schedules()->attach($parentReguler->id, ['day_of_week' => 'Jumat']);
         $emp2->schedules()->attach($parentReguler->id, ['day_of_week' => 'Jumat']);
         $emp3->schedules()->attach($shiftPagi->id, ['day_of_week' => 'Jumat']);
         $emp5->schedules()->attach($shiftPagi->id, ['day_of_week' => 'Jumat']);
+        $emp6->schedules()->attach($shiftPagi->id, ['day_of_week' => 'Jumat']);
 
         // Roster spesifik tanggal 2026-12-11 (Jumat): emp4 Shift Malam, emp5 override Libur / OFF
         DB::table('employee_schedule')->insert([
@@ -566,11 +568,13 @@ class ReportExportsTest extends TestCase
             ],
         ]);
 
+        // Hadir lengkap (sudah check-in & check-out)
         Attendance::create([
             'employee_id' => $emp1->id,
             'schedule_id' => $childWeekday->id,
             'date' => '2026-12-11',
             'check_in' => '08:25:00',
+            'check_out' => '17:00:00',
             'status' => 'hadir',
         ]);
         LeaveRequest::create([
@@ -581,12 +585,23 @@ class ReportExportsTest extends TestCase
             'reason' => 'Cuti keluarga',
             'status' => 'approved',
         ]);
+        // Terlambat (sudah check-in & check-out)
         Attendance::create([
             'employee_id' => $emp3->id,
             'schedule_id' => $shiftPagi->id,
             'date' => '2026-12-11',
             'check_in' => '08:30:00',
+            'check_out' => '14:00:00',
             'status' => 'telat',
+        ]);
+        // Baru check-in (belum check-out, shift masih berjalan pukul 10:00) -> masuk tidak_lengkap, bukan hadir lengkap
+        Attendance::create([
+            'employee_id' => $emp6->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-12-11',
+            'check_in' => '07:55:00',
+            'check_out' => null,
+            'status' => 'hadir',
         ]);
 
         Sanctum::actingAs($admin);
@@ -595,17 +610,19 @@ class ReportExportsTest extends TestCase
         $sumRes->assertOk()->assertJson([
             'success' => true,
             'data' => [
+                'semua' => 5,
                 'hadir' => 1,
                 'terlambat' => 1,
+                'tidak_lengkap' => 1,
                 'cuti' => 1,
                 'belum_hadir' => 1,
                 'alpha' => 0,
                 'schedule_summary' => [
                     'mode' => 'daily',
-                    'total_pegawai_aktif' => 5,
-                    'terjadwal' => 4,
+                    'total_pegawai_aktif' => 6,
+                    'terjadwal' => 5,
                     'cuti_terjadwal' => 1,
-                    'bisa_absen' => 3,
+                    'bisa_absen' => 4,
                     'libur_atau_tanpa_jadwal' => 1,
                     'schedule_count' => 3,
                 ],
@@ -616,8 +633,25 @@ class ReportExportsTest extends TestCase
         $this->assertSame(2, $schedules[$childWeekday->id]['scheduled_employees']);
         $this->assertSame(1, $schedules[$childWeekday->id]['checked_in']);
         $this->assertSame(1, $schedules[$childWeekday->id]['cuti']);
+        $this->assertSame(2, $schedules[$shiftPagi->id]['scheduled_employees']);
+        $this->assertSame(2, $schedules[$shiftPagi->id]['checked_in']);
         $this->assertSame(1, $schedules[$shiftMalam->id]['scheduled_employees']);
         $this->assertSame(1, $schedules[$shiftMalam->id]['belum_hadir']);
+
+        // Filter Hadir Lengkap hanya mengembalikan emp1 (yang sudah check-out), tidak mengikutkan emp6
+        $hadirRes = $this->getJson('/api/attendance?date=2026-12-11&status[]=hadir');
+        $hadirRes->assertOk()->assertJson(['success' => true]);
+        $hadirRows = $hadirRes->json('data');
+        $this->assertCount(1, $hadirRows);
+        $this->assertSame($emp1->id, $hadirRows[0]['employee_id']);
+
+        // emp6 yang belum check-out masuk ke filter tidak_lengkap dengan flag is_shift_ongoing = true
+        $incRes = $this->getJson('/api/attendance?date=2026-12-11&status[]=tidak_lengkap');
+        $incRes->assertOk()->assertJson(['success' => true]);
+        $incRows = $incRes->json('data');
+        $this->assertCount(1, $incRows);
+        $this->assertSame($emp6->id, $incRows[0]['employee_id']);
+        $this->assertTrue($incRows[0]['is_shift_ongoing']);
 
         // Filter riwayat tabel berdasarkan Shift Malam -> hanya Pegawai Empat (belum_hadir)
         $malamRes = $this->getJson('/api/attendance?date=2026-12-11&schedule_id='.$shiftMalam->id);
@@ -627,11 +661,11 @@ class ReportExportsTest extends TestCase
         $this->assertSame($emp4->id, $malamRows[0]['employee_id']);
         $this->assertSame('belum_hadir', $malamRows[0]['status']);
 
-        // Filter departemen IGD saja -> 3 aktif, 2 terjadwal, 1 libur, 2 jadwal aktif
+        // Filter departemen IGD saja -> 4 aktif, 3 terjadwal, 1 libur, 2 jadwal aktif
         $igdRes = $this->getJson('/api/attendance/status-summary?date=2026-12-11&department_id='.$deptIgd->id);
-        $igdRes->assertOk()->assertJsonPath('data.schedule_summary.total_pegawai_aktif', 3)
-            ->assertJsonPath('data.schedule_summary.terjadwal', 2)
-            ->assertJsonPath('data.schedule_summary.bisa_absen', 2)
+        $igdRes->assertOk()->assertJsonPath('data.schedule_summary.total_pegawai_aktif', 4)
+            ->assertJsonPath('data.schedule_summary.terjadwal', 3)
+            ->assertJsonPath('data.schedule_summary.bisa_absen', 3)
             ->assertJsonPath('data.schedule_summary.libur_atau_tanpa_jadwal', 1)
             ->assertJsonPath('data.schedule_summary.schedule_count', 2);
     }

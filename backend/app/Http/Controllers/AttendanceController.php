@@ -1665,9 +1665,12 @@ class AttendanceController extends Controller
             }
         }
 
+        $totalSemua = $hadir + $telat + $tidakLengkap + $belumHadir + $alpha + $cuti;
+
         return response()->json([
             'success' => true,
             'data' => [
+                'semua' => $totalSemua,
                 'hadir' => $hadir,
                 'terlambat' => $telat,
                 'alpha' => $alpha,
@@ -2213,8 +2216,12 @@ class AttendanceController extends Controller
 
     private function formatRowFromAttendance($att, $emp, $matchingShift, ?Carbon $referenceTime = null)
     {
-        $isIncomplete = AttendanceRules::isAttendanceIncomplete($att, $emp, $referenceTime, $matchingShift);
-        $displayStatus = $isIncomplete ? 'tidak_lengkap' : $att->status;
+        $hasMissingCheckout = $att->check_in !== null
+            && $att->check_out === null
+            && in_array($att->status, ['hadir', 'telat'], true);
+        $isShiftEndedIncomplete = AttendanceRules::isAttendanceIncomplete($att, $emp, $referenceTime, $matchingShift);
+        $displayStatus = ($isShiftEndedIncomplete || $hasMissingCheckout) ? 'tidak_lengkap' : $att->status;
+        $isShiftOngoing = $hasMissingCheckout && ! $isShiftEndedIncomplete;
 
         return [
             'id' => $att->id,
@@ -2224,6 +2231,7 @@ class AttendanceController extends Controller
             'check_out' => $att->check_out,
             'status' => $att->status,
             'display_status' => $displayStatus,
+            'is_shift_ongoing' => $isShiftOngoing,
             'duration_min' => $att->duration_minutes,
             'latitude' => $att->latitude,
             'longitude' => $att->longitude,
