@@ -877,4 +877,134 @@ class ReportExportsTest extends TestCase
             $empA->id
         );
     }
+
+    public function test_range_attendance_history_pagination_status_shift_and_multi_month_work(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin', 'name' => 'Admin Range']);
+        $dept = Department::create(['name' => 'Rawat Inap Seulanga']);
+        $shiftPagi = Schedule::create([
+            'name' => 'Pagi',
+            'start_time' => '08:00:00',
+            'end_time' => '14:00:00',
+            'shift_type' => 'normal',
+        ]);
+        $shiftMalam = Schedule::create([
+            'name' => 'Malam',
+            'start_time' => '20:00:00',
+            'end_time' => '08:00:00',
+            'shift_type' => 'normal',
+        ]);
+
+        $emp1 = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Alya', 'role' => 'employee'])->id,
+            'department_id' => $dept->id,
+            'nik_ktp' => 'RNG-001',
+            'status' => 'active',
+        ]);
+        $emp2 = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Bagas', 'role' => 'employee'])->id,
+            'department_id' => $dept->id,
+            'nik_ktp' => 'RNG-002',
+            'status' => 'active',
+        ]);
+
+        // Banyak roster work_date historis agar membuktikan query tetap hemat memori dan akurat
+        DB::table('employee_schedule')->insert([
+            [
+                'employee_id' => $emp1->id,
+                'schedule_id' => $shiftMalam->id,
+                'day_of_week' => null,
+                'work_date' => '2026-11-15',
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'employee_id' => $emp2->id,
+                'schedule_id' => $shiftPagi->id,
+                'day_of_week' => 'Senin',
+                'work_date' => null,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+
+        // Hadir lengkap Nov 2026
+        Attendance::create([
+            'employee_id' => $emp1->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-11-10',
+            'check_in' => '07:55:00',
+            'check_out' => '14:05:00',
+            'status' => 'hadir',
+        ]);
+        // Hadir tidak lengkap (tanpa check-out) Nov 2026 -> status tampilan tidak_lengkap
+        Attendance::create([
+            'employee_id' => $emp2->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-11-12',
+            'check_in' => '07:58:00',
+            'check_out' => null,
+            'status' => 'hadir',
+        ]);
+        // Alpha Des 2026
+        Attendance::create([
+            'employee_id' => $emp1->id,
+            'schedule_id' => $shiftMalam->id,
+            'date' => '2026-12-10',
+            'status' => 'alpha',
+        ]);
+        // Cuti lintas hari Nov 2026
+        LeaveRequest::create([
+            'employee_id' => $emp1->id,
+            'type' => 'cuti',
+            'start_date' => '2026-11-15',
+            'end_date' => '2026-11-16',
+            'reason' => 'Izin tahunan',
+            'status' => 'approved',
+        ]);
+
+        Setting::set('alpha_reconciled_through', '2026-12-31');
+        Sanctum::actingAs($admin);
+
+        // 1. Paginasi lintas bulan (1 Nov - 12 Des 2026) -> 4 total rows (3 attendance + 1 leave)
+        $p1 = $this->getJson('/api/attendance?date_from=2026-11-01&date_to=2026-12-12&page=1&per_page=2');
+        $p1->assertOk()
+            ->assertJsonPath('meta.total', 4)
+            ->assertJsonPath('meta.last_page', 2)
+            ->assertJsonPath('meta.current_page', 1);
+        $this->assertCount(2, $p1->json('data'));
+        $this->assertSame('2026-12-10', $p1->json('data.0.date'));
+        $this->assertSame('leave_period', $p1->json('data.1.row_type'));
+
+        // 2. Filter status tidak_lengkap & hadir (hadir tidak boleh mengikutkan tidak_lengkap)
+        $incRes = $this->getJson('/api/attendance?date_from=2026-11-01&date_to=2026-12-12&status[]=tidak_lengkap');
+        $incRes->assertOk()->assertJsonPath('meta.total', 1);
+        $this->assertSame('tidak_lengkap', $incRes->json('data.0.display_status'));
+        $this->assertSame($emp2->id, $incRes->json('data.0.employee_id'));
+
+        $hadirRes = $this->getJson('/api/attendance?date_from=2026-11-01&date_to=2026-12-12&status[]=hadir');
+        $hadirRes->assertOk()->assertJsonPath('meta.total', 1);
+        $this->assertSame($emp1->id, $hadirRes->json('data.0.employee_id'));
+        $this->assertSame('2026-11-10', $hadirRes->json('data.0.date'));
+
+        // 3. Filter shift spesifik pada rentang tanggal (Malam -> alpha 10 Des + cuti 15 Nov via roster)
+        $shiftRes = $this->getJson('/api/attendance?date_from=2026-11-01&date_to=2026-12-12&schedule_id=' . $shiftMalam->id);
+        $shiftRes->assertOk()->assertJsonPath('meta.total', 2);
+
+        // 4. Bulanan November & rentang terbalik/kosong tetap HTTP 200
+        $novSummary = $this->getJson('/api/attendance/status-summary?date_from=2026-11-01&date_to=2026-11-30');
+        $novSummary->assertOk()
+            ->assertJsonPath('data.hadir', 1)
+            ->assertJsonPath('data.tidak_lengkap', 1)
+            ->assertJsonPath('data.cuti', 1)
+            ->assertJsonPath('data.alpha', 0);
+
+        $reversedSummary = $this->getJson('/api/attendance/status-summary?date_from=2026-11-15&date_to=2026-10-12');
+        $reversedSummary->assertOk()
+            ->assertJsonPath('data.semua', 0)
+            ->assertJsonPath('data.alpha_summary.total_alpha', 0);
+
+        $reversedHistory = $this->getJson('/api/attendance?date_from=2026-11-15&date_to=2026-10-12&page=1&per_page=20');
+        $reversedHistory->assertOk()->assertJsonPath('meta.total', 0);
+    }
 }
