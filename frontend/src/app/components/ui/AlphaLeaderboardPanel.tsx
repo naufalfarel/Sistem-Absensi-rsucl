@@ -2,11 +2,13 @@ import { useState, useMemo } from "react";
 import {
   AlertTriangle,
   Building2,
+  Calendar,
   CalendarRange,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   RotateCcw,
+  RefreshCw,
   Search,
   UserX,
   X,
@@ -16,13 +18,60 @@ import type {
   AlphaLeaderboardEmployee,
   AlphaSummary,
 } from "../../../services/api";
+import { INDO_MONTHS } from "./MonthYearDeptFilter";
+
+export interface AlphaPeriodControls {
+  mode: "daily" | "monthly" | "range";
+  dateFrom?: string;
+  dateTo?: string;
+  month: number; // 0 = Semua Bulan, 1..12 = Jan..Des
+  year: number;
+  onSelectDaily: () => void;
+  onSelectMonthly: (month: number, year: number) => void;
+  onSelectQuickDays: (days: 7 | 30) => void;
+  onSelectRange: (from: string, to: string) => void;
+}
+
+export function getMonthDateBounds(
+  year: number,
+  month: number,
+): { from: string; to: string } {
+  if (month <= 0) {
+    return { from: `${year}-01-01`, to: `${year}-12-31` };
+  }
+  const mm = String(month).padStart(2, "0");
+  const lastDay = new Date(year, month, 0).getDate();
+  return {
+    from: `${year}-${mm}-01`,
+    to: `${year}-${mm}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+export function getRollingDaysFromDate(
+  endDateStr: string,
+  days: number,
+): string {
+  const parts = endDateStr.split("-").map(Number);
+  const d =
+    parts.length === 3 && !parts.some(Number.isNaN)
+      ? new Date(parts[0], parts[1] - 1, parts[2])
+      : new Date();
+  d.setDate(d.getDate() - Math.max(0, days - 1));
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
 
 interface AlphaLeaderboardPanelProps {
   alphaSummary: AlphaSummary | null;
   loading?: boolean;
+  errorMsg?: string | null;
+  onRefresh?: () => void;
   modeLabel: string;
   isDailyMode?: boolean;
   onSwitchToMonthly?: () => void;
+  periodControls?: AlphaPeriodControls;
   activeDepartmentId?: string | number | "";
   activeDepartmentLabel?: string;
   activeSearch?: string;
@@ -65,9 +114,12 @@ function getInitials(name: string): string {
 export function AlphaLeaderboardPanel({
   alphaSummary,
   loading = false,
+  errorMsg = null,
+  onRefresh,
   modeLabel,
   isDailyMode = false,
   onSwitchToMonthly,
+  periodControls,
   activeDepartmentId = "",
   activeDepartmentLabel,
   activeSearch = "",
@@ -132,33 +184,33 @@ export function AlphaLeaderboardPanel({
   };
 
   return (
-    <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-4 space-y-3">
+    <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-3.5 sm:p-4 space-y-3 overflow-hidden">
       {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 w-full lg:flex-1">
           <div className="w-8 h-8 rounded-xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center flex-shrink-0 mt-0.5">
             <UserX size={15} />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <h3 className="text-[13px] font-bold text-gray-900">
                 Peringkat Alpha Terbanyak
               </h3>
-              <span className="px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 text-[10.5px] font-semibold">
+              <span className="px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 text-[10.5px] font-semibold max-w-full truncate">
                 {modeLabel}
               </span>
               {activeDepartmentLabel && (
-                <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[10.5px] font-semibold">
+                <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[10.5px] font-semibold max-w-full truncate">
                   Unit: {activeDepartmentLabel}
                 </span>
               )}
               {activeSearch.trim() !== "" && (
-                <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10.5px] font-semibold">
+                <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[10.5px] font-semibold max-w-full truncate">
                   Akun: &ldquo;{activeSearch.trim()}&rdquo;
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-gray-500 mt-0.5">
+            <p className="text-[11px] text-gray-500 mt-1 leading-relaxed break-words">
               {totalAlpha === 0 ? (
                 "Tidak ada catatan alpha pada periode dan filter yang aktif."
               ) : (
@@ -185,7 +237,7 @@ export function AlphaLeaderboardPanel({
         </div>
 
         {/* Summary Pills & Action Controls */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 w-full lg:w-auto lg:justify-end">
           <span className="px-2.5 py-1 rounded-xl bg-rose-50 text-rose-700 text-[11px] font-bold">
             {totalAlpha} Alpha
           </span>
@@ -237,13 +289,198 @@ export function AlphaLeaderboardPanel({
               </>
             )}
           </button>
+
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-600 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              title="Muat ulang data peringkat alpha"
+            >
+              <RefreshCw size={12} className={loading ? "animate-spin text-rose-600" : ""} />
+              <span className="hidden sm:inline">{loading ? "Memuat..." : "Muat Ulang"}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Expandable Body */}
       {expanded && (
-        <div className="pt-3 border-t border-gray-100">
-          {loading && !alphaSummary ? (
+        <div className="pt-3 border-t border-gray-100 space-y-3">
+          {periodControls && (() => {
+            const currentYear = new Date().getFullYear();
+            const years = Array.from({ length: 5 }, (_, idx) => currentYear - 2 + idx);
+            if (!years.includes(periodControls.year)) {
+              years.push(periodControls.year);
+              years.sort((a, b) => a - b);
+            }
+
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 p-2.5 rounded-xl bg-gray-50/80 border border-gray-100">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10.5px] font-bold text-gray-500 uppercase tracking-wide mr-1">
+                    Periode:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={periodControls.onSelectDaily}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                      periodControls.mode === "daily"
+                        ? "bg-rose-600 text-white shadow-xs"
+                        : "bg-white border border-gray-200 text-gray-700 hover:bg-gray-50"
+                    }`}
+                  >
+                    Harian
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      periodControls.onSelectMonthly(
+                        periodControls.month,
+                        periodControls.year,
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                      periodControls.mode === "monthly"
+                        ? "bg-rose-600 text-white shadow-xs"
+                        : "bg-white border border-gray-200 text-gray-700 hover:bg-gray-50"
+                    }`}
+                  >
+                    Bulanan (1 Bulan)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => periodControls.onSelectQuickDays(7)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 transition-colors cursor-pointer"
+                  >
+                    7 Hari
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => periodControls.onSelectQuickDays(30)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 transition-colors cursor-pointer"
+                  >
+                    30 Hari
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const bounds = getMonthDateBounds(
+                        periodControls.year,
+                        periodControls.month,
+                      );
+                      periodControls.onSelectRange(
+                        periodControls.dateFrom || bounds.from,
+                        periodControls.dateTo || bounds.to,
+                      );
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                      periodControls.mode === "range"
+                        ? "bg-rose-600 text-white shadow-xs"
+                        : "bg-white border border-gray-200 text-gray-700 hover:bg-gray-50"
+                    }`}
+                  >
+                    Rentang Waktu
+                  </button>
+                </div>
+
+                {/* Picker Kontekstual untuk Mode Bulanan atau Rentang Waktu */}
+                {periodControls.mode === "monthly" && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={periodControls.month}
+                      onChange={(e) =>
+                        periodControls.onSelectMonthly(
+                          Number(e.target.value),
+                          periodControls.year,
+                        )
+                      }
+                      aria-label="Pilih bulan peringkat alpha"
+                      className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-rose-400 cursor-pointer"
+                    >
+                      <option value={0}>Semua Bulan ({periodControls.year})</option>
+                      {INDO_MONTHS.map((name, idx) => (
+                        <option key={name} value={idx + 1}>
+                          {name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={periodControls.year}
+                      onChange={(e) =>
+                        periodControls.onSelectMonthly(
+                          periodControls.month,
+                          Number(e.target.value),
+                        )
+                      }
+                      aria-label="Pilih tahun peringkat alpha"
+                      className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 focus:outline-none focus:border-rose-400 cursor-pointer"
+                    >
+                      {years.map((y) => (
+                        <option key={y} value={y}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {periodControls.mode === "range" && (
+                  <div className="flex flex-wrap items-center gap-1.5 bg-white px-2.5 py-1 rounded-lg border border-gray-200">
+                    <Calendar size={12} className="text-gray-400" />
+                    <input
+                      type="date"
+                      value={periodControls.dateFrom || ""}
+                      onChange={(e) => {
+                        const nextFrom = e.target.value;
+                        const currentTo = periodControls.dateTo || nextFrom;
+                        periodControls.onSelectRange(
+                          nextFrom,
+                          currentTo < nextFrom ? nextFrom : currentTo,
+                        );
+                      }}
+                      className="text-[11px] font-semibold text-gray-700 bg-transparent focus:outline-none cursor-pointer"
+                    />
+                    <span className="text-[11px] text-gray-400 font-semibold">
+                      s/d
+                    </span>
+                    <input
+                      type="date"
+                      value={periodControls.dateTo || ""}
+                      onChange={(e) => {
+                        const nextTo = e.target.value;
+                        const currentFrom = periodControls.dateFrom || nextTo;
+                        periodControls.onSelectRange(
+                          currentFrom > nextTo ? nextTo : currentFrom,
+                          nextTo,
+                        );
+                      }}
+                      className="text-[11px] font-semibold text-gray-700 bg-transparent focus:outline-none cursor-pointer"
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {errorMsg ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 py-4 px-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">
+              <div className="flex items-center gap-2 text-[11.5px] font-semibold">
+                <AlertTriangle size={15} className="text-rose-600 flex-shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+              {onRefresh && (
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  Coba Lagi
+                </button>
+              )}
+            </div>
+          ) : loading && !alphaSummary ? (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 animate-pulse">
               <div className="lg:col-span-7 space-y-2">
                 {[1, 2, 3].map((i) => (
@@ -257,7 +494,7 @@ export function AlphaLeaderboardPanel({
               </div>
             </div>
           ) : totalAlpha === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 py-4 px-4 rounded-xl bg-emerald-50/50 border border-dashed border-emerald-200">
+            <div className={`flex flex-wrap items-center justify-between gap-3 py-4 px-4 rounded-xl bg-emerald-50/50 border border-dashed border-emerald-200 transition-opacity ${loading ? "opacity-60" : ""}`}>
               <div className="flex items-center gap-2.5">
                 <CheckCircle2
                   size={18}
@@ -286,7 +523,7 @@ export function AlphaLeaderboardPanel({
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <div className={`grid grid-cols-1 lg:grid-cols-12 gap-4 items-start transition-opacity ${loading ? "opacity-60" : ""}`}>
               {/* Left Column: Employee / Account Leaderboard */}
               <div className="lg:col-span-7 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -358,125 +595,119 @@ export function AlphaLeaderboardPanel({
                           type="button"
                           onClick={() => onSelectEmployee?.(emp)}
                           disabled={!onSelectEmployee}
-                          className={`w-full text-left p-3 rounded-xl border transition-all ${
+                          className={`w-full text-left p-3 rounded-xl border transition-all space-y-2 ${
                             idx === 0 && !localQuery
                               ? "border-rose-200 bg-rose-50/35 hover:border-rose-300 hover:bg-rose-50/60"
                               : "border-gray-100 bg-gray-50/50 hover:border-rose-200 hover:bg-rose-50/30"
                           } ${onSelectEmployee ? "cursor-pointer" : "cursor-default"}`}
                         >
-                          <div className="flex items-start gap-2.5">
-                            {/* Rank Number */}
-                            <span
-                              className={`w-6 h-6 rounded-lg text-[11px] font-extrabold flex items-center justify-center flex-shrink-0 mt-0.5 ${rankBadgeStyle(rank)}`}
-                            >
-                              #{rank}
-                            </span>
+                          {/* Baris Identitas Utama: Rank + Avatar + Nama + Jumlah Alpha */}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span
+                                className={`w-6 h-6 rounded-lg text-[11px] font-extrabold flex items-center justify-center flex-shrink-0 ${rankBadgeStyle(rank)}`}
+                              >
+                                #{rank}
+                              </span>
 
-                            {/* Avatar */}
-                            <div className="w-8 h-8 rounded-xl bg-rose-100/70 text-rose-700 flex items-center justify-center flex-shrink-0 overflow-hidden border border-white shadow-xs">
-                              {hasPhoto ? (
-                                <img
-                                  src={emp.profile_picture!}
-                                  alt={emp.name}
-                                  className="w-full h-full object-cover"
-                                  onError={() =>
-                                    setFailedImages((prev) => ({
-                                      ...prev,
-                                      [emp.employee_id]: true,
-                                    }))
-                                  }
-                                />
-                              ) : (
-                                <span className="text-[10.5px] font-bold">
-                                  {getInitials(emp.name)}
+                              <div className="w-8 h-8 rounded-xl bg-rose-100/70 text-rose-700 flex items-center justify-center flex-shrink-0 overflow-hidden border border-white shadow-xs">
+                                {hasPhoto ? (
+                                  <img
+                                    src={emp.profile_picture!}
+                                    alt={emp.name}
+                                    className="w-full h-full object-cover"
+                                    onError={() =>
+                                      setFailedImages((prev) => ({
+                                        ...prev,
+                                        [emp.employee_id]: true,
+                                      }))
+                                    }
+                                  />
+                                ) : (
+                                  <span className="text-[10.5px] font-bold">
+                                    {getInitials(emp.name)}
+                                  </span>
+                                )}
+                              </div>
+
+                              <p className="text-[12px] font-bold text-gray-900 leading-snug line-clamp-2 break-words min-w-0">
+                                {emp.name}
+                              </p>
+                            </div>
+
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-rose-100 text-rose-700 text-[11.5px] sm:text-[12px] font-extrabold flex-shrink-0">
+                              {emp.alpha_count}x Alpha
+                            </span>
+                          </div>
+
+                          {/* Unit Kerja, Jabatan & NIK dengan lebar penuh agar tidak terjepit di HP */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200/80 text-[10px] font-semibold text-gray-700">
+                              {emp.department}
+                            </span>
+                            {emp.position && (
+                              <span className="text-[10px] text-gray-500">
+                                {emp.position}
+                              </span>
+                            )}
+                            <span className="text-[10px] font-mono text-gray-400 break-all">
+                              {emp.nik_ktp}
+                            </span>
+                          </div>
+
+                          {/* Proportional Progress Bar */}
+                          <div className="h-1.5 w-full rounded-full bg-gray-200/70 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                rank === 1
+                                  ? "bg-rose-600"
+                                  : rank <= 3
+                                    ? "bg-rose-500"
+                                    : "bg-rose-400"
+                              }`}
+                              style={{ width: `${barPct}%` }}
+                            />
+                          </div>
+
+                          {/* Context Counts + Alpha Dates */}
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {visibleDates.map((d) => (
+                                <span
+                                  key={d}
+                                  className="px-1.5 py-0.5 rounded bg-white border border-rose-100 text-rose-700 text-[9.5px] font-semibold"
+                                >
+                                  {formatShortDate(d)}
+                                </span>
+                              ))}
+                              {extraDates > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 text-[9.5px] font-semibold">
+                                  +{extraDates} tgl
                                 </span>
                               )}
                             </div>
 
-                            {/* Identity + Alpha Progress Bar */}
-                            <div className="min-w-0 flex-1 space-y-1.5">
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                  <p className="text-[12px] font-bold text-gray-900 truncate">
-                                    {emp.name}
-                                  </p>
-                                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                    <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200/80 text-[10px] font-semibold text-gray-700">
-                                      {emp.department}
-                                    </span>
-                                    {emp.position && (
-                                      <span className="text-[10px] text-gray-500 truncate">
-                                        {emp.position}
-                                      </span>
-                                    )}
-                                    <span className="text-[10px] font-mono text-gray-400">
-                                      {emp.nik_ktp}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                <div className="text-right flex-shrink-0">
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-rose-100 text-rose-700 text-[12px] font-extrabold">
-                                    {emp.alpha_count}x Alpha
-                                  </span>
-                                </div>
-                              </div>
-
-                              {/* Proportional Progress Bar */}
-                              <div className="h-1.5 w-full rounded-full bg-gray-200/70 overflow-hidden">
-                                <div
-                                  className={`h-full rounded-full transition-all ${
-                                    rank === 1
-                                      ? "bg-rose-600"
-                                      : rank <= 3
-                                        ? "bg-rose-500"
-                                        : "bg-rose-400"
-                                  }`}
-                                  style={{ width: `${barPct}%` }}
-                                />
-                              </div>
-
-                              {/* Context Counts + Alpha Dates */}
-                              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
-                                <div className="flex flex-wrap items-center gap-1">
-                                  {visibleDates.map((d) => (
-                                    <span
-                                      key={d}
-                                      className="px-1.5 py-0.5 rounded bg-white border border-rose-100 text-rose-700 text-[9.5px] font-semibold"
-                                    >
-                                      {formatShortDate(d)}
-                                    </span>
-                                  ))}
-                                  {extraDates > 0 && (
-                                    <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 text-[9.5px] font-semibold">
-                                      +{extraDates} tgl
-                                    </span>
-                                  )}
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-1.5 text-[9.5px] font-semibold text-gray-500">
-                                  {emp.hadir_count > 0 && (
-                                    <span className="text-emerald-700">
-                                      Hadir: {emp.hadir_count}
-                                    </span>
-                                  )}
-                                  {emp.terlambat_count > 0 && (
-                                    <span className="text-amber-700">
-                                      Telat: {emp.terlambat_count}
-                                    </span>
-                                  )}
-                                  {emp.cuti_count > 0 && (
-                                    <span className="text-purple-700">
-                                      Cuti: {emp.cuti_count}
-                                    </span>
-                                  )}
-                                  {onSelectEmployee && (
-                                    <span className="text-rose-600 hidden sm:inline">
-                                      · Klik filter riwayat →
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[9.5px] font-semibold text-gray-500">
+                              {emp.hadir_count > 0 && (
+                                <span className="text-emerald-700">
+                                  Hadir: {emp.hadir_count}
+                                </span>
+                              )}
+                              {emp.terlambat_count > 0 && (
+                                <span className="text-amber-700">
+                                  Telat: {emp.terlambat_count}
+                                </span>
+                              )}
+                              {emp.cuti_count > 0 && (
+                                <span className="text-purple-700">
+                                  Cuti: {emp.cuti_count}
+                                </span>
+                              )}
+                              {onSelectEmployee && (
+                                <span className="text-rose-600 hidden sm:inline">
+                                  · Klik filter riwayat →
+                                </span>
+                              )}
                             </div>
                           </div>
                         </button>
@@ -577,8 +808,8 @@ export function AlphaLeaderboardPanel({
                           />
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 mt-1.5 text-[10px]">
-                          <span className="text-gray-600 truncate">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 mt-1.5 text-[10px]">
+                          <span className="text-gray-600 break-words min-w-0">
                             Tertinggi:{" "}
                             <span className="font-semibold text-gray-800">
                               {dept.top_employee_name}

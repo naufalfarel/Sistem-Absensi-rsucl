@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Calendar, Search, RefreshCw, CheckCircle2, Clock, XCircle, FileText,
   Eye, Building2, UserCheck, AlertTriangle, ChevronLeft, ChevronRight, X, Image as ImageIcon,
@@ -12,7 +12,10 @@ import {
 } from '../../../services/api';
 import { MonthYearDeptFilter, INDO_MONTHS } from '../ui/MonthYearDeptFilter';
 import { AttendanceLocationMap } from '../ui/AttendanceLocationMap';
-import { AlphaLeaderboardPanel } from '../ui/AlphaLeaderboardPanel';
+import {
+  AlphaLeaderboardPanel,
+  getRollingDaysFromDate,
+} from '../ui/AlphaLeaderboardPanel';
 import * as XLSX from 'xlsx';
 // @ts-ignore
 import XLSXStyle from 'xlsx-js-style';
@@ -100,6 +103,8 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
     tidak_lengkap: 0
   });
   const [alphaSummary, setAlphaSummary] = useState<AlphaSummary | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [exporting, setExporting] = useState<boolean>(false);
 
@@ -174,7 +179,9 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
 
   // Fetch Attendance History & Summary from Backend
   const fetchData = async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
+    setSummaryError(null);
     try {
       const summaryQueryParams: any = {};
       if (activeParams.date) summaryQueryParams.date = activeParams.date;
@@ -183,26 +190,37 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
       if (activeParams.department_id) summaryQueryParams.department_id = activeParams.department_id;
       if (activeParams.search) summaryQueryParams.search = activeParams.search;
 
-      const [historyRes, summaryRes] = await Promise.all([
+      const [historySettled, summarySettled] = await Promise.allSettled([
         attendanceApi.historyAdmin(activeParams),
         attendanceApi.statusSummary(summaryQueryParams)
       ]);
 
-      if (historyRes.success) {
-        setRecords(historyRes.data || []);
-        if (historyRes.meta) {
-          setMeta(historyRes.meta);
+      if (seq !== fetchSeqRef.current) return;
+
+      if (historySettled.status === 'fulfilled' && historySettled.value.success) {
+        setRecords(historySettled.value.data || []);
+        if (historySettled.value.meta) {
+          setMeta(historySettled.value.meta);
         }
       }
 
-      if (summaryRes.success && summaryRes.data) {
-        setSummary(summaryRes.data);
-        setAlphaSummary(summaryRes.data.alpha_summary ?? null);
+      if (summarySettled.status === 'fulfilled' && summarySettled.value.success && summarySettled.value.data) {
+        setSummary(summarySettled.value.data);
+        setAlphaSummary(summarySettled.value.data.alpha_summary ?? null);
+      } else {
+        setAlphaSummary(null);
+        setSummaryError('Gagal memuat ringkasan & peringkat alpha untuk periode ini.');
       }
     } catch (err) {
-      console.error('Gagal mengambil data absensi staf:', err);
+      if (seq === fetchSeqRef.current) {
+        console.error('Gagal mengambil data absensi staf:', err);
+        setAlphaSummary(null);
+        setSummaryError('Terjadi gangguan saat memuat data absensi.');
+      }
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -426,34 +444,35 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
   };
 
   return (
-    <div className="space-y-6 font-sans pb-10">
+    <div className="space-y-4 sm:space-y-6 font-sans pb-10 min-w-0">
       {/* ── HEADER TITLE BANNER ────────────────────────────────────────── */}
-      <div className="page-banner rounded-3xl p-6 text-white relative overflow-hidden">
+      <div className="page-banner rounded-3xl p-4 sm:p-6 text-white relative overflow-hidden">
         <div className="relative flex flex-col sm:flex-row sm:items-center justify-between gap-4 z-10">
-          <div>
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/20 text-white text-[11px] font-bold mb-2 backdrop-blur-xs">
-              <Building2 size={13} /> Unit Terpilih: {currentDeptLabel}
+          <div className="min-w-0">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/20 text-white text-[11px] font-bold mb-2 backdrop-blur-xs max-w-full">
+              <Building2 size={13} className="flex-shrink-0" />
+              <span className="truncate">Unit Terpilih: {currentDeptLabel}</span>
             </div>
-            <h1 className="text-xl md:text-2xl font-bold tracking-tight">Riwayat Absensi Staf Bagian</h1>
-            <p className="text-[12.5px] text-white/85 mt-1 leading-relaxed max-w-xl">
+            <h1 className="text-lg sm:text-xl md:text-2xl font-bold tracking-tight">Riwayat Absensi Staf Bagian</h1>
+            <p className="text-[12px] sm:text-[12.5px] text-white/85 mt-1 leading-relaxed max-w-xl">
               Memantau status kehadiran staf di unit kerja Anda serta mengekspor laporan ke Excel.
             </p>
           </div>
-          <div className="flex items-center gap-2.5 flex-wrap self-start sm:self-auto">
+          <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap self-start sm:self-auto">
             {/* Tombol Export Excel */}
             <button
               onClick={exportToExcel}
               disabled={exporting}
-              className="flex items-center gap-2 px-4 py-2.5 bg-white text-[#16A34A] hover:bg-green-50 rounded-2xl text-[12px] font-bold transition-all shadow-md active:scale-95 cursor-pointer disabled:opacity-50"
+              className="flex items-center gap-2 px-3.5 sm:px-4 py-2 sm:py-2.5 bg-white text-[#16A34A] hover:bg-green-50 rounded-2xl text-[11.5px] sm:text-[12px] font-bold transition-all shadow-md active:scale-95 cursor-pointer disabled:opacity-50"
             >
-              <FileSpreadsheet size={16} />
+              <FileSpreadsheet size={15} />
               {exporting ? 'Mengekspor Excel...' : 'Cetak ke Excel (.xlsx)'}
             </button>
 
             {/* Tombol Refresh */}
             <button
               onClick={() => { setCurrentPage(1); fetchData(); }}
-              className="flex items-center gap-2 px-4 py-2.5 bg-white/20 hover:bg-white/30 text-white rounded-2xl text-[12px] font-bold transition-all border border-white/30 cursor-pointer active:scale-95"
+              className="flex items-center gap-2 px-3.5 sm:px-4 py-2 sm:py-2.5 bg-white/20 hover:bg-white/30 text-white rounded-2xl text-[11.5px] sm:text-[12px] font-bold transition-all border border-white/30 cursor-pointer active:scale-95"
             >
               <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
               Refresh
@@ -463,48 +482,48 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
       </div>
 
       {/* ── SUMMARY COUNTER CARDS ───────────────────────────────────────── */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
         {/* Total Hadir */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-150 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-green-50 text-[#16A34A] border border-green-100 flex items-center justify-center flex-shrink-0">
-            <CheckCircle2 size={20} />
+        <div className="bg-white rounded-2xl p-3 sm:p-4 border border-gray-150 shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl sm:rounded-2xl bg-green-50 text-[#16A34A] border border-green-100 flex items-center justify-center flex-shrink-0">
+            <CheckCircle2 size={18} />
           </div>
-          <div>
-            <p className="text-[10.5px] font-bold text-gray-400 uppercase tracking-wider">Hadir Tepat Waktu</p>
-            <p className="text-xl font-extrabold text-gray-900 mt-0.5">{summary.hadir}</p>
+          <div className="min-w-0">
+            <p className="text-[9.5px] sm:text-[10.5px] font-bold text-gray-400 uppercase tracking-wider leading-tight">Hadir Tepat Waktu</p>
+            <p className="text-lg sm:text-xl font-extrabold text-gray-900 mt-0.5">{summary.hadir}</p>
           </div>
         </div>
 
         {/* Terlambat */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-150 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-amber-50 text-amber-600 border border-amber-100 flex items-center justify-center flex-shrink-0">
-            <Clock size={20} />
+        <div className="bg-white rounded-2xl p-3 sm:p-4 border border-gray-150 shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl sm:rounded-2xl bg-amber-50 text-amber-600 border border-amber-100 flex items-center justify-center flex-shrink-0">
+            <Clock size={18} />
           </div>
-          <div>
-            <p className="text-[10.5px] font-bold text-gray-400 uppercase tracking-wider">Terlambat</p>
-            <p className="text-xl font-extrabold text-amber-600 mt-0.5">{summary.terlambat}</p>
+          <div className="min-w-0">
+            <p className="text-[9.5px] sm:text-[10.5px] font-bold text-gray-400 uppercase tracking-wider leading-tight">Terlambat</p>
+            <p className="text-lg sm:text-xl font-extrabold text-amber-600 mt-0.5">{summary.terlambat}</p>
           </div>
         </div>
 
         {/* Alpa */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-150 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-600 border border-red-100 flex items-center justify-center flex-shrink-0">
-            <XCircle size={20} />
+        <div className="bg-white rounded-2xl p-3 sm:p-4 border border-gray-150 shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl sm:rounded-2xl bg-red-50 text-red-600 border border-red-100 flex items-center justify-center flex-shrink-0">
+            <XCircle size={18} />
           </div>
-          <div>
-            <p className="text-[10.5px] font-bold text-gray-400 uppercase tracking-wider">Alpa / Belum Absen</p>
-            <p className="text-xl font-extrabold text-red-600 mt-0.5">{summary.alpha}</p>
+          <div className="min-w-0">
+            <p className="text-[9.5px] sm:text-[10.5px] font-bold text-gray-400 uppercase tracking-wider leading-tight">Alpa / Belum Absen</p>
+            <p className="text-lg sm:text-xl font-extrabold text-red-600 mt-0.5">{summary.alpha}</p>
           </div>
         </div>
 
         {/* Cuti / Sakit */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-150 shadow-xs flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-2xl bg-blue-50 text-blue-600 border border-blue-100 flex items-center justify-center flex-shrink-0">
-            <FileText size={20} />
+        <div className="bg-white rounded-2xl p-3 sm:p-4 border border-gray-150 shadow-xs flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl sm:rounded-2xl bg-blue-50 text-blue-600 border border-blue-100 flex items-center justify-center flex-shrink-0">
+            <FileText size={18} />
           </div>
-          <div>
-            <p className="text-[10.5px] font-bold text-gray-400 uppercase tracking-wider">Cuti / Sakit / Izin</p>
-            <p className="text-xl font-extrabold text-blue-600 mt-0.5">{summary.cuti}</p>
+          <div className="min-w-0">
+            <p className="text-[9.5px] sm:text-[10.5px] font-bold text-gray-400 uppercase tracking-wider leading-tight">Cuti / Sakit / Izin</p>
+            <p className="text-lg sm:text-xl font-extrabold text-blue-600 mt-0.5">{summary.cuti}</p>
           </div>
         </div>
       </div>
@@ -513,11 +532,42 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
       <AlphaLeaderboardPanel
         alphaSummary={alphaSummary}
         loading={loading}
+        errorMsg={summaryError}
+        onRefresh={fetchData}
         modeLabel={activePeriodText}
         isDailyMode={filterMode === 'daily'}
         onSwitchToMonthly={() => {
           setFilterMode('monthly');
           setCurrentPage(1);
+        }}
+        periodControls={{
+          mode: filterMode,
+          dateFrom,
+          dateTo,
+          month: filterMonth,
+          year: filterYear,
+          onSelectDaily: () => {
+            setFilterMode('daily');
+            setCurrentPage(1);
+          },
+          onSelectMonthly: (m, y) => {
+            setFilterMonth(m);
+            setFilterYear(y);
+            setFilterMode('monthly');
+            setCurrentPage(1);
+          },
+          onSelectQuickDays: (days) => {
+            setDateFrom(getRollingDaysFromDate(todayStr, days));
+            setDateTo(todayStr);
+            setFilterMode('range');
+            setCurrentPage(1);
+          },
+          onSelectRange: (from, to) => {
+            setDateFrom(from);
+            setDateTo(to);
+            setFilterMode('range');
+            setCurrentPage(1);
+          },
         }}
         activeDepartmentId={selectedDeptId === 'all' ? '' : selectedDeptId}
         activeDepartmentLabel={
@@ -554,14 +604,14 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
       />
 
       {/* ── FILTER TOOLBAR UTAMA ────────────────────────────────────────── */}
-      <div className="bg-white rounded-3xl p-5 border border-gray-150 shadow-xs space-y-4">
+      <div className="bg-white rounded-3xl p-3.5 sm:p-5 border border-gray-150 shadow-xs space-y-4 overflow-hidden">
         {/* Top Row: Mode Selection & Search Form */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-gray-100">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 pb-4 border-b border-gray-100">
           {/* Filter Mode Toggle: Bulanan, Harian, Custom Rentang */}
-          <div className="flex items-center gap-1.5 bg-gray-100 p-1 rounded-2xl w-fit">
+          <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 bg-gray-100 p-1 rounded-2xl w-full sm:w-fit">
             <button
               onClick={() => { setFilterMode('monthly'); setCurrentPage(1); }}
-              className={`px-3.5 py-1.5 rounded-xl text-[12px] font-bold transition-all cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-1.5 rounded-xl text-[11px] sm:text-[12px] font-bold text-center transition-all cursor-pointer ${
                 filterMode === 'monthly' ? 'bg-[#16A34A] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'
               }`}
             >
@@ -569,7 +619,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
             </button>
             <button
               onClick={() => { setFilterMode('daily'); setCurrentPage(1); }}
-              className={`px-3.5 py-1.5 rounded-xl text-[12px] font-bold transition-all cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-1.5 rounded-xl text-[11px] sm:text-[12px] font-bold text-center transition-all cursor-pointer ${
                 filterMode === 'daily' ? 'bg-[#16A34A] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'
               }`}
             >
@@ -577,7 +627,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
             </button>
             <button
               onClick={() => { setFilterMode('range'); setCurrentPage(1); }}
-              className={`px-3.5 py-1.5 rounded-xl text-[12px] font-bold transition-all cursor-pointer ${
+              className={`px-2 sm:px-3.5 py-1.5 rounded-xl text-[11px] sm:text-[12px] font-bold text-center transition-all cursor-pointer ${
                 filterMode === 'range' ? 'bg-[#16A34A] text-white shadow-xs' : 'text-gray-600 hover:text-gray-900'
               }`}
             >
@@ -586,7 +636,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
           </div>
 
           {/* Search Form */}
-          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 flex-1 max-w-md">
+          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 w-full md:flex-1 md:max-w-md">
             <div className="relative flex-1">
               <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
               <input
@@ -607,9 +657,9 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
         </div>
 
         {/* Bottom Row: Month/Year & Department Picker & Status Filters */}
-        <div className="staff-attendance-filters flex flex-col md:flex-row md:items-end justify-between gap-4 flex-wrap">
+        <div className="staff-attendance-filters flex flex-col md:flex-row md:items-end justify-between gap-4 flex-wrap min-w-0">
           {/* Date & Department Picker Component */}
-          <div className="flex items-end gap-3 flex-wrap">
+          <div className="flex items-end gap-3 flex-wrap w-full md:w-auto min-w-0">
             {filterMode === 'monthly' && (
               <MonthYearDeptFilter
                 month={filterMonth}
@@ -621,36 +671,37 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
                 onYearChange={(y) => { setFilterYear(y); setCurrentPage(1); }}
                 onDeptChange={(d) => { setSelectedDeptId(d); setCurrentPage(1); }}
                 embedded={true}
+                className="w-full"
               />
             )}
 
             {filterMode === 'daily' && (
-              <div className="flex items-end gap-3 flex-wrap">
-                <div>
+              <div className="flex items-end gap-3 flex-wrap w-full sm:w-auto">
+                <div className="w-full sm:w-auto">
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
                     PILIH TANGGAL
                   </label>
                   <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-full px-4 py-2 shadow-xs">
-                    <Calendar size={15} className="text-[#16A34A]" />
+                    <Calendar size={15} className="text-[#16A34A] flex-shrink-0" />
                     <input
                       type="date"
                       value={selectedDate}
                       onChange={(e) => { setSelectedDate(e.target.value); setCurrentPage(1); }}
-                      className="bg-transparent text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
+                      className="w-full sm:w-auto bg-transparent text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
                     />
                   </div>
                 </div>
 
                 {/* Dropdown Bagian/Unit untuk Harian */}
                 {departments.length > 0 && (
-                  <div>
+                  <div className="w-full sm:w-auto">
                     <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
                       UNIT KERJA / BAGIAN
                     </label>
                     <select
                       value={selectedDeptId}
                       onChange={(e) => { setSelectedDeptId(e.target.value); setCurrentPage(1); }}
-                      className="px-4 py-2 border border-gray-200 rounded-full text-[13px] font-semibold text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] cursor-pointer shadow-xs min-w-[180px]"
+                      className="w-full sm:w-auto sm:min-w-[180px] max-w-full px-4 py-2 border border-gray-200 rounded-full text-[13px] font-semibold text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] cursor-pointer shadow-xs"
                     >
                       <option value="all">Semua Unit Kerja</option>
                       {departments.map((d) => (
@@ -663,43 +714,43 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
             )}
 
             {filterMode === 'range' && (
-              <div className="flex items-end gap-3 flex-wrap">
-                <div>
+              <div className="flex items-end gap-2.5 sm:gap-3 flex-wrap w-full sm:w-auto">
+                <div className="flex-1 min-w-[130px] sm:flex-none">
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">DARI TANGGAL</label>
-                  <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-full px-4 py-2 shadow-xs">
-                    <Calendar size={15} className="text-[#16A34A]" />
+                  <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-full px-3.5 py-2 shadow-xs">
+                    <Calendar size={14} className="text-[#16A34A] flex-shrink-0" />
                     <input
                       type="date"
                       value={dateFrom}
                       onChange={(e) => { setDateFrom(e.target.value); setCurrentPage(1); }}
-                      className="bg-transparent text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
+                      className="w-full sm:w-auto bg-transparent text-[12.5px] sm:text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
                     />
                   </div>
                 </div>
-                <span className="text-gray-400 font-bold text-xs pb-2">s/d</span>
-                <div>
+                <span className="text-gray-400 font-bold text-xs pb-2 hidden sm:inline">s/d</span>
+                <div className="flex-1 min-w-[130px] sm:flex-none">
                   <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">SAMPAI TANGGAL</label>
-                  <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-full px-4 py-2 shadow-xs">
-                    <Calendar size={15} className="text-[#16A34A]" />
+                  <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-full px-3.5 py-2 shadow-xs">
+                    <Calendar size={14} className="text-[#16A34A] flex-shrink-0" />
                     <input
                       type="date"
                       value={dateTo}
                       onChange={(e) => { setDateTo(e.target.value); setCurrentPage(1); }}
-                      className="bg-transparent text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
+                      className="w-full sm:w-auto bg-transparent text-[12.5px] sm:text-[13px] font-bold text-gray-800 focus:outline-none cursor-pointer"
                     />
                   </div>
                 </div>
 
                 {/* Dropdown Bagian/Unit untuk Rentang Tanggal */}
                 {departments.length > 0 && (
-                  <div>
+                  <div className="w-full sm:w-auto">
                     <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
                       UNIT KERJA / BAGIAN
                     </label>
                     <select
                       value={selectedDeptId}
                       onChange={(e) => { setSelectedDeptId(e.target.value); setCurrentPage(1); }}
-                      className="px-4 py-2 border border-gray-200 rounded-full text-[13px] font-semibold text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] cursor-pointer shadow-xs min-w-[180px]"
+                      className="w-full sm:w-auto sm:min-w-[180px] max-w-full px-4 py-2 border border-gray-200 rounded-full text-[13px] font-semibold text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] cursor-pointer shadow-xs"
                     >
                       <option value="all">Semua Unit Kerja</option>
                       {departments.map((d) => (
@@ -713,9 +764,9 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
           </div>
 
           {/* Status Filter Tabs */}
-          <div>
+          <div className="w-full md:w-auto min-w-0">
             <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">STATUS KEHADIRAN</label>
-            <div className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-full p-1 overflow-x-auto scrollbar-none">
+            <div className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-full p-1 max-w-full overflow-x-auto scrollbar-none">
               {[
                 { id: 'all', label: 'Semua Status' },
                 { id: 'hadir', label: 'Hadir' },
@@ -744,11 +795,11 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
 
       {/* ── TABLE ATTENDANCE MONITORING LIST ────────────────────────────── */}
       <div className="bg-white rounded-3xl border border-gray-150 shadow-xs overflow-hidden">
-        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between flex-wrap gap-2">
-          <div className="flex items-center gap-2">
-            <UserCheck size={18} className="text-[#16A34A]" />
+        <div className="px-4 sm:px-6 py-4 border-b border-gray-100 flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center flex-wrap gap-2 min-w-0">
+            <UserCheck size={18} className="text-[#16A34A] flex-shrink-0" />
             <h3 className="text-[14.5px] font-bold text-gray-900">Daftar Kehadiran Staf</h3>
-            <span className="text-[11px] font-bold text-gray-500 bg-gray-100 px-2.5 py-0.5 rounded-full">
+            <span className="text-[11px] font-bold text-gray-500 bg-gray-100 px-2.5 py-0.5 rounded-full max-w-full truncate">
               {currentDeptLabel} ({activePeriodText})
             </span>
           </div>

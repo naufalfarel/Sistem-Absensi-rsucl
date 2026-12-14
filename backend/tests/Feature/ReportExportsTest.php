@@ -839,5 +839,42 @@ class ReportExportsTest extends TestCase
             ->assertJsonPath('data.alpha_summary.affected_departments', 1)
             ->assertJsonPath('data.alpha_summary.top_employees.0.employee_id', $empB->id)
             ->assertJsonPath('data.alpha_summary.top_departments.0.department_id', $deptFarmasi->id);
+
+        // 5. Mode 1 bulan penuh (Desember) dengan >30 pegawai alpha tidak terpotong di angka 30
+        Sanctum::actingAs($admin);
+        for ($i = 1; $i <= 32; $i++) {
+            $extraEmp = Employee::create([
+                'user_id' => User::factory()->create(['name' => sprintf('Pegawai Alpha %02d', $i), 'role' => 'employee'])->id,
+                'department_id' => $deptIgd->id,
+                'nik_ktp' => sprintf('117100000001%04d', $i),
+                'status' => 'active',
+            ]);
+            Attendance::create([
+                'employee_id' => $extraEmp->id,
+                'schedule_id' => $shiftPagi->id,
+                'date' => '2026-12-02',
+                'status' => 'alpha',
+            ]);
+        }
+
+        $fullMonthRes = $this->getJson('/api/attendance/status-summary?date_from=2026-12-01&date_to=2026-12-31');
+        $fullMonthRes->assertOk()
+            ->assertJsonPath('data.alpha_summary.total_alpha', 38)
+            ->assertJsonPath('data.alpha_summary.affected_employees', 35);
+        $this->assertCount(35, $fullMonthRes->json('data.alpha_summary.top_employees'));
+
+        // Pastikan total alpha IGD pada filter "Semua Unit" identik dengan saat difilter unit IGD saja
+        $igdAllDeptsEntry = collect($fullMonthRes->json('data.alpha_summary.top_departments'))
+            ->firstWhere('department_id', $deptIgd->id);
+        $igdOnlyMonthRes = $this->getJson('/api/attendance/status-summary?date_from=2026-12-01&date_to=2026-12-31&department_id=' . $deptIgd->id);
+        $igdOnlyMonthRes->assertOk();
+        $this->assertSame(
+            $igdOnlyMonthRes->json('data.alpha_summary.total_alpha'),
+            $igdAllDeptsEntry['alpha_count']
+        );
+        $this->assertSame(
+            $igdOnlyMonthRes->json('data.alpha_summary.top_employees.0.employee_id'),
+            $empA->id
+        );
     }
 }

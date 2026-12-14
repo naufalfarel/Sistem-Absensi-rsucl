@@ -68,7 +68,7 @@ export function MonthYearDeptFilter({
   return (
     <div className={containerStyle}>
       {/* ── BULAN ────────────────────────────────────────── */}
-      <div>
+      <div className="flex-1 min-w-[125px] sm:flex-none">
         <label className="block text-xs font-medium text-gray-600 mb-1">
           Bulan
         </label>
@@ -76,7 +76,7 @@ export function MonthYearDeptFilter({
           aria-label="Bulan"
           value={month}
           onChange={(e) => onMonthChange(Number(e.target.value))}
-          className="px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
+          className="w-full sm:w-auto max-w-full px-3 sm:px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
         >
           {showAllMonthsOption && <option value={0}>Semua Bulan</option>}
           {INDO_MONTHS.map((m, i) => (
@@ -88,7 +88,7 @@ export function MonthYearDeptFilter({
       </div>
 
       {/* ── TAHUN ────────────────────────────────────────── */}
-      <div>
+      <div className="flex-1 min-w-[100px] sm:flex-none">
         <label className="block text-xs font-medium text-gray-600 mb-1">
           Tahun
         </label>
@@ -96,7 +96,7 @@ export function MonthYearDeptFilter({
           aria-label="Tahun"
           value={year}
           onChange={(e) => onYearChange(Number(e.target.value))}
-          className="px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
+          className="w-full sm:w-auto max-w-full px-3 sm:px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
         >
           {showAllYearsOption && <option value={0}>Semua Tahun</option>}
           {effectiveYearRange.map((y) => (
@@ -109,7 +109,7 @@ export function MonthYearDeptFilter({
 
       {/* ── DEPARTEMEN / BAGIAN (OPSIONAL) ────────────────── */}
       {onDeptChange && (
-        <div>
+        <div className="w-full sm:w-auto min-w-0">
           <label className="block text-xs font-medium text-gray-600 mb-1">
             Unit kerja
           </label>
@@ -117,7 +117,7 @@ export function MonthYearDeptFilter({
             aria-label="Unit kerja"
             value={deptId ?? "all"}
             onChange={(e) => onDeptChange(e.target.value)}
-            className="px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
+            className="w-full sm:w-auto max-w-full px-3 sm:px-4 py-2 border border-gray-200 rounded-lg text-[13px] font-medium text-gray-700 bg-white focus:outline-none focus:border-[#16A34A] focus:ring-2 focus:ring-[#16A34A]/10 transition-all cursor-pointer shadow-xs"
           >
             <option value="all">Semua Unit kerja</option>
             {departments?.map((d) => (

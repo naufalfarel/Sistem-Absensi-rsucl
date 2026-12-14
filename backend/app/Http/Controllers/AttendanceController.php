@@ -1662,7 +1662,7 @@ class AttendanceController extends Controller
             }
         }
 
-        ['rows' => $rows, 'schedule_summary' => $scheduleSummary] = $this->buildHistoryAndScheduleStats($request, true);
+        ['rows' => $rows, 'schedule_summary' => $scheduleSummary] = $this->buildHistoryAndScheduleStats($request, true, true);
 
         $hadir = 0;
         $telat = 0;
@@ -1816,7 +1816,7 @@ class AttendanceController extends Controller
             'total_alpha' => $totalAlpha,
             'affected_employees' => count($alphaEmployees),
             'affected_departments' => count($topDepartments),
-            'top_employees' => array_slice($alphaEmployees, 0, 30),
+            'top_employees' => array_slice($alphaEmployees, 0, 500),
             'top_departments' => $topDepartments,
         ];
     }
@@ -1826,7 +1826,7 @@ class AttendanceController extends Controller
      *
      * @return array{rows: array<int, array<string, mixed>>, schedule_summary: array<string, mixed>}
      */
-    private function buildHistoryAndScheduleStats(Request $request, bool $withScheduleStats = true): array
+    private function buildHistoryAndScheduleStats(Request $request, bool $withScheduleStats = true, bool $forSummaryOnly = false): array
     {
         $user = $request->user();
         $dateFrom = $request->query('date_from');
@@ -1835,8 +1835,12 @@ class AttendanceController extends Controller
         $isRangeMode = ! empty($dateFrom) && ! empty($dateTo);
 
         // 1. Get active employees matching search and department filters
+        $empRelations = $isRangeMode
+            ? ['user:id,name,profile_picture', 'department:id,name', 'position:id,name', 'schedules']
+            : ['user:id,name,profile_picture', 'department:id,name', 'position:id,name', 'schedules.children'];
+
         $empQuery = Employee::where('status', 'active')
-            ->with(['user', 'department', 'position', 'schedules.children']);
+            ->with($empRelations);
 
         // Scope to PJ Bagian department(s) if user is PJ Bagian and not Admin
         if ($user->isPjBagian() && ! $user->isAdmin()) {
@@ -1864,8 +1868,27 @@ class AttendanceController extends Controller
         }
 
         $employees = $empQuery->get();
+        $employeesById = $employees->keyBy('id');
         $employeeIds = $employees->pluck('id')->toArray();
-        $schedulesById = Schedule::with('children')->get()->keyBy('id');
+        $schedulesById = $isRangeMode
+            ? Schedule::all()->keyBy('id')
+            : Schedule::with('children')->get()->keyBy('id');
+
+        $employeeSummaries = [];
+        $weeklyShiftByEmpDay = [];
+        foreach ($employees as $empItem) {
+            $employeeSummaries[$empItem->id] = $this->formatEmployeeSummary($empItem);
+            if ($isRangeMode) {
+                $byDay = [];
+                foreach ($empItem->schedules as $schedItem) {
+                    $dow = $schedItem->pivot->day_of_week ?? null;
+                    if ($dow && empty($schedItem->pivot->work_date) && ! isset($byDay[$dow])) {
+                        $byDay[$dow] = $schedItem;
+                    }
+                }
+                $weeklyShiftByEmpDay[$empItem->id] = $byDay;
+            }
+        }
 
         $rows = [];
         $dayMap = [
@@ -2027,7 +2050,9 @@ class AttendanceController extends Controller
                     $effectiveShift = ($att->relationLoaded('schedule') && $att->schedule)
                         ? $att->schedule
                         : $matchingShift;
-                    $formattedRow = $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef);
+                    $formattedRow = $forSummaryOnly
+                        ? $this->formatSummaryRowFromAttendance($att, $emp, $effectiveShift, $nowRef, $employeeSummaries[$emp->id])
+                        : $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef, $employeeSummaries[$emp->id]);
                     $rows[] = $formattedRow;
 
                     $terjadwalDaily++;
@@ -2043,7 +2068,15 @@ class AttendanceController extends Controller
                     }
                 } elseif ($leaves->has($emp->id)) {
                     $leave = $leaves->get($emp->id);
-                    $rows[] = $this->formatRowFromLeave($leave, $emp, $targetDate, $matchingShift, 'daily');
+                    $rows[] = $forSummaryOnly
+                        ? [
+                            'id' => 'leave_'.$leave->id,
+                            'employee_id' => $emp->id,
+                            'date' => $targetDate,
+                            'status' => $leave->type,
+                            'employee' => $employeeSummaries[$emp->id],
+                        ]
+                        : $this->formatRowFromLeave($leave, $emp, $targetDate, $matchingShift, 'daily', $employeeSummaries[$emp->id]);
 
                     if ($hasShift) {
                         $terjadwalDaily++;
@@ -2098,7 +2131,15 @@ class AttendanceController extends Controller
                             $note = 'Belum Absen Masuk';
                         }
 
-                        $rows[] = $this->formatRowForAbsent($emp, $targetDate, $status, $note, $matchingShift);
+                        $rows[] = $forSummaryOnly
+                            ? [
+                                'id' => null,
+                                'employee_id' => $emp->id,
+                                'date' => $targetDate,
+                                'status' => $status,
+                                'employee' => $employeeSummaries[$emp->id],
+                            ]
+                            : $this->formatRowForAbsent($emp, $targetDate, $status, $note, $matchingShift, $employeeSummaries[$emp->id]);
 
                         if ($withScheduleStats) {
                             $recordShiftBucket(
@@ -2113,14 +2154,39 @@ class AttendanceController extends Controller
                 }
             }
         } else {
-            // Mode Rentang Tanggal
-            $attendances = Attendance::whereIn('employee_id', $employeeIds ?: [0])
+            // Mode Rentang Tanggal (gunakan lookup O(1), preload work_date roster, dan hindari N+1 query)
+            $attQuery = Attendance::whereIn('employee_id', $employeeIds ?: [0])
                 ->whereDate('date', '>=', $dateFrom)
-                ->whereDate('date', '<=', $dateTo)
-                ->with(['holiday', 'schedule'])
-                ->get();
+                ->whereDate('date', '<=', $dateTo);
 
-            $leaves = LeaveRequest::where('status', 'approved')
+            if ($forSummaryOnly) {
+                $attQuery->select(['id', 'employee_id', 'schedule_id', 'date', 'check_in', 'check_out', 'status'])
+                    ->with(['schedule:id,name,start_time,end_time,shift_type']);
+            } else {
+                $attQuery->with(['holiday', 'schedule']);
+            }
+
+            $attendances = $attQuery->get();
+
+            $rangeRosterMap = [];
+            if (! empty($employeeIds) && Schema::hasColumn('employee_schedule', 'work_date')) {
+                $rosterRows = DB::table('employee_schedule')
+                    ->whereIn('employee_id', $employeeIds)
+                    ->whereDate('work_date', '>=', $dateFrom)
+                    ->whereDate('work_date', '<=', $dateTo)
+                    ->whereNotNull('work_date')
+                    ->get(['employee_id', 'schedule_id', 'work_date']);
+
+                foreach ($rosterRows as $rr) {
+                    $wDate = substr((string) $rr->work_date, 0, 10);
+                    $rSched = $schedulesById->get($rr->schedule_id);
+                    if ($rSched && ! isset($rangeRosterMap[$rr->employee_id.'|'.$wDate])) {
+                        $rangeRosterMap[$rr->employee_id.'|'.$wDate] = $rSched;
+                    }
+                }
+            }
+
+            $leaveQuery = LeaveRequest::where('status', 'approved')
                 ->whereIn('employee_id', $employeeIds ?: [0])
                 ->whereDate('start_date', '<=', $dateTo)
                 ->where(function ($q) use ($dateFrom) {
@@ -2131,29 +2197,39 @@ class AttendanceController extends Controller
                         $q2->whereNotNull('actual_end_date')
                             ->whereDate('actual_end_date', '>=', $dateFrom);
                     });
-                })
-                ->with(['specialLeaveCategory'])
-                ->get();
+                });
+
+            if ($forSummaryOnly) {
+                $leaveQuery->select(['id', 'employee_id', 'type', 'start_date', 'end_date', 'actual_end_date']);
+            } else {
+                $leaveQuery->with(['specialLeaveCategory']);
+            }
+
+            $leaves = $leaveQuery->get();
 
             $scheduledEmpIdsRange = [];
 
             foreach ($attendances as $att) {
-                $emp = $employees->firstWhere('id', $att->employee_id);
+                $emp = $employeesById->get($att->employee_id);
                 if (! $emp) {
                     continue;
                 }
 
+                $attDateStr = $att->date ? $att->date->toDateString() : null;
                 $dayName = $att->date ? ($dayMap[$att->date->dayOfWeek] ?? null) : null;
-                $weeklyShift = $dayName
-                    ? $emp->schedules->first(function ($s) use ($dayName) {
-                        return $s->pivot->day_of_week === $dayName && empty($s->pivot->work_date);
-                    })
-                    : null;
                 $effectiveShift = ($att->relationLoaded('schedule') && $att->schedule)
                     ? $att->schedule
-                    : $weeklyShift;
+                    : ($att->schedule_id ? $schedulesById->get($att->schedule_id) : null);
 
-                $formattedRow = $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef);
+                if (! $effectiveShift) {
+                    $effectiveShift = ($attDateStr ? ($rangeRosterMap[$emp->id.'|'.$attDateStr] ?? null) : null)
+                        ?? ($dayName ? ($weeklyShiftByEmpDay[$emp->id][$dayName] ?? null) : null);
+                }
+
+                $cachedEmp = $employeeSummaries[$emp->id];
+                $formattedRow = $forSummaryOnly
+                    ? $this->formatSummaryRowFromAttendance($att, $emp, $effectiveShift, $nowRef, $cachedEmp)
+                    : $this->formatRowFromAttendance($att, $emp, $effectiveShift, $nowRef, $cachedEmp);
                 $rows[] = $formattedRow;
                 $scheduledEmpIdsRange[$emp->id] = true;
 
@@ -2165,18 +2241,27 @@ class AttendanceController extends Controller
             }
 
             foreach ($leaves as $leave) {
-                $emp = $employees->firstWhere('id', $leave->employee_id);
+                $emp = $employeesById->get($leave->employee_id);
                 if (! $emp) {
                     continue;
                 }
 
                 $startDateCarbon = Carbon::parse($leave->start_date, 'Asia/Jakarta');
+                $leaveDateStr = $startDateCarbon->toDateString();
                 $dayName = $dayMap[$startDateCarbon->dayOfWeek];
-                $matchingShift = $emp->schedules->first(function ($s) use ($dayName) {
-                    return $s->pivot->day_of_week === $dayName && empty($s->pivot->work_date);
-                });
+                $matchingShift = ($rangeRosterMap[$emp->id.'|'.$leaveDateStr] ?? null)
+                    ?? ($weeklyShiftByEmpDay[$emp->id][$dayName] ?? null);
 
-                $rows[] = $this->formatRowFromLeave($leave, $emp, $leave->start_date, $matchingShift, 'leave_period');
+                $cachedEmp = $employeeSummaries[$emp->id];
+                $rows[] = $forSummaryOnly
+                    ? [
+                        'id' => 'leave_'.$leave->id,
+                        'employee_id' => $emp->id,
+                        'date' => $leaveDateStr,
+                        'status' => $leave->type,
+                        'employee' => $cachedEmp,
+                    ]
+                    : $this->formatRowFromLeave($leave, $emp, $leave->start_date, $matchingShift, 'leave_period', $cachedEmp);
                 $scheduledEmpIdsRange[$emp->id] = true;
 
                 if ($withScheduleStats && $matchingShift) {
@@ -2187,18 +2272,20 @@ class AttendanceController extends Controller
             $terjadwalDaily = count($scheduledEmpIdsRange);
         }
 
-        // Sort rows: date DESC, name A-Z
-        usort($rows, function ($a, $b) {
-            $dateA = (string) (($a['row_type'] === 'leave_period' ? $a['start_date'] : $a['date']) ?? '');
-            $dateB = (string) (($b['row_type'] === 'leave_period' ? $b['start_date'] : $b['date']) ?? '');
+        if (! $forSummaryOnly) {
+            // Sort rows: date DESC, name A-Z
+            usort($rows, function ($a, $b) {
+                $dateA = (string) (($a['row_type'] === 'leave_period' ? $a['start_date'] : $a['date']) ?? '');
+                $dateB = (string) (($b['row_type'] === 'leave_period' ? $b['start_date'] : $b['date']) ?? '');
 
-            $dateComp = strcmp($dateB, $dateA);
-            if ($dateComp !== 0) {
-                return $dateComp;
-            }
+                $dateComp = strcmp($dateB, $dateA);
+                if ($dateComp !== 0) {
+                    return $dateComp;
+                }
 
-            return strcmp((string) ($a['employee']['name'] ?? ''), (string) ($b['employee']['name'] ?? ''));
-        });
+                return strcmp((string) ($a['employee']['name'] ?? ''), (string) ($b['employee']['name'] ?? ''));
+            });
+        }
 
         $scheduleItems = [];
         if ($withScheduleStats) {
@@ -2354,14 +2441,45 @@ class AttendanceController extends Controller
         ];
     }
 
-    private function formatRowFromAttendance($att, $emp, $matchingShift, ?Carbon $referenceTime = null)
+    /**
+     * Menghitung status tampilan dan status shift berjalan satu baris attendance.
+     *
+     * @return array{display_status: string, is_shift_ongoing: bool}
+     */
+    private function resolveAttendanceDisplayState($att, $emp, $matchingShift, ?Carbon $referenceTime = null): array
     {
         $hasMissingCheckout = $att->check_in !== null
             && $att->check_out === null
             && in_array($att->status, ['hadir', 'telat'], true);
-        $isShiftEndedIncomplete = AttendanceRules::isAttendanceIncomplete($att, $emp, $referenceTime, $matchingShift);
-        $displayStatus = ($isShiftEndedIncomplete || $hasMissingCheckout) ? 'tidak_lengkap' : $att->status;
-        $isShiftOngoing = $hasMissingCheckout && ! $isShiftEndedIncomplete;
+        $isShiftEndedIncomplete = $hasMissingCheckout
+            ? AttendanceRules::isAttendanceIncomplete($att, $emp, $referenceTime, $matchingShift)
+            : false;
+
+        return [
+            'display_status' => ($isShiftEndedIncomplete || $hasMissingCheckout) ? 'tidak_lengkap' : $att->status,
+            'is_shift_ongoing' => $hasMissingCheckout && ! $isShiftEndedIncomplete,
+        ];
+    }
+
+    private function formatSummaryRowFromAttendance($att, $emp, $matchingShift, ?Carbon $referenceTime = null, ?array $cachedEmployee = null): array
+    {
+        $state = $this->resolveAttendanceDisplayState($att, $emp, $matchingShift, $referenceTime);
+
+        return [
+            'id' => $att->id,
+            'employee_id' => $emp->id,
+            'date' => $att->date ? $att->date->toDateString() : null,
+            'status' => $att->status,
+            'display_status' => $state['display_status'],
+            'employee' => $cachedEmployee ?? $this->formatEmployeeSummary($emp),
+        ];
+    }
+
+    private function formatRowFromAttendance($att, $emp, $matchingShift, ?Carbon $referenceTime = null, ?array $cachedEmployee = null)
+    {
+        $state = $this->resolveAttendanceDisplayState($att, $emp, $matchingShift, $referenceTime);
+        $displayStatus = $state['display_status'];
+        $isShiftOngoing = $state['is_shift_ongoing'];
 
         return [
             'id' => $att->id,
@@ -2399,11 +2517,11 @@ class AttendanceController extends Controller
             'is_holiday_work' => (bool) $att->is_holiday_work,
             'holiday' => $att->relationLoaded('holiday') && $att->holiday ? $att->holiday->name : ($att->holiday ? $att->holiday->name : null),
             'row_type' => 'daily',
-            'employee' => $this->formatEmployeeSummary($emp),
+            'employee' => $cachedEmployee ?? $this->formatEmployeeSummary($emp),
         ];
     }
 
-    private function formatRowFromLeave($leave, $emp, $date, $matchingShift, $rowType)
+    private function formatRowFromLeave($leave, $emp, $date, $matchingShift, $rowType, ?array $cachedEmployee = null)
     {
         return [
             'id' => 'leave_'.$leave->id,
@@ -2441,11 +2559,11 @@ class AttendanceController extends Controller
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => $rowType,
-            'employee' => $this->formatEmployeeSummary($emp),
+            'employee' => $cachedEmployee ?? $this->formatEmployeeSummary($emp),
         ];
     }
 
-    private function formatRowForAbsent($emp, $date, $status, $note, $matchingShift)
+    private function formatRowForAbsent($emp, $date, $status, $note, $matchingShift, ?array $cachedEmployee = null)
     {
         return [
             'id' => null,
@@ -2480,7 +2598,7 @@ class AttendanceController extends Controller
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => 'daily',
-            'employee' => $this->formatEmployeeSummary($emp),
+            'employee' => $cachedEmployee ?? $this->formatEmployeeSummary($emp),
         ];
     }
 

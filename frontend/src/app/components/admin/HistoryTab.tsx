@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Search,
   Calendar,
@@ -19,9 +19,13 @@ import {
   ScheduleAvailabilitySummary,
   AlphaSummary,
 } from "../../../services/api";
-import { MonthYearDeptFilter } from "../ui/MonthYearDeptFilter";
+import { MonthYearDeptFilter, INDO_MONTHS } from "../ui/MonthYearDeptFilter";
 import { AttendanceLocationMap } from "../ui/AttendanceLocationMap";
-import { AlphaLeaderboardPanel } from "../ui/AlphaLeaderboardPanel";
+import {
+  AlphaLeaderboardPanel,
+  getMonthDateBounds,
+  getRollingDaysFromDate,
+} from "../ui/AlphaLeaderboardPanel";
 
 const statusConfig: Record<
   string,
@@ -56,6 +60,8 @@ export function HistoryTab() {
   // State daftar objek rekaman riwayat absensi yang ditarik dari API
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
   const [selected, setSelected] = useState<AttendanceRecord | null>(null);
 
   // State untuk preview pas foto besar
@@ -65,9 +71,12 @@ export function HistoryTab() {
   } | null>(null);
 
   // Filters State
-  const [viewMode, setViewMode] = useState<"daily" | "range">("daily");
+  const [viewMode, setViewMode] = useState<"daily" | "monthly" | "range">("daily");
   const [date, setDate] = useState(todayStr);
-  const [dateFrom, setDateFrom] = useState(todayStr);
+  const [dateFrom, setDateFrom] = useState(() => {
+    const now = new Date();
+    return getMonthDateBounds(now.getFullYear(), now.getMonth() + 1).from;
+  });
   const [dateTo, setDateTo] = useState(todayStr);
 
   const [searchVal, setSearchVal] = useState("");
@@ -122,6 +131,15 @@ export function HistoryTab() {
     fetchDepts();
   }, []);
 
+  const applyMonthlyView = (monthNum: number, yearNum: number) => {
+    const bounds = getMonthDateBounds(yearNum, monthNum);
+    setFilterMonth(monthNum);
+    setFilterYear(yearNum);
+    setViewMode("monthly");
+    setDateFrom(bounds.from);
+    setDateTo(bounds.to);
+  };
+
   // Debounce search value
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -145,9 +163,11 @@ export function HistoryTab() {
     setPage(1);
   }, [viewMode, date, dateFrom, dateTo, departmentId, statusFilter, selectedShift]);
 
-  // Fetch data
+  // Fetch data (dengan request sequence guard & Promise.allSettled agar data lama tidak tertinggal)
   const loadData = async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
+    setSummaryError(null);
     try {
       const baseParams = {
         search: search || undefined,
@@ -173,13 +193,15 @@ export function HistoryTab() {
           : {}),
       };
 
-      const [summaryRes, recordsRes] = await Promise.all([
+      const [summarySettled, recordsSettled] = await Promise.allSettled([
         attendanceApi.statusSummary(baseParams),
         attendanceApi.historyAdmin(historyParams),
       ]);
 
-      if (summaryRes.success) {
-        const d = summaryRes.data;
+      if (seq !== loadSeqRef.current) return;
+
+      if (summarySettled.status === "fulfilled" && summarySettled.value.success) {
+        const d = summarySettled.value.data;
         const computedSemua =
           d.semua ??
           d.hadir +
@@ -199,18 +221,30 @@ export function HistoryTab() {
         });
         setScheduleSummary(d.schedule_summary ?? null);
         setAlphaSummary(d.alpha_summary ?? null);
+      } else {
+        setAlphaSummary(null);
+        setSummaryError(
+          "Gagal memuat ringkasan & peringkat alpha untuk periode ini. Klik Coba Lagi.",
+        );
       }
-      if (recordsRes.success) {
-        setRecords(recordsRes.data);
-        if (recordsRes.meta) {
-          setTotalPages(recordsRes.meta.last_page);
-          setTotalRecords(recordsRes.meta.total);
+
+      if (recordsSettled.status === "fulfilled" && recordsSettled.value.success) {
+        setRecords(recordsSettled.value.data);
+        if (recordsSettled.value.meta) {
+          setTotalPages(recordsSettled.value.meta.last_page);
+          setTotalRecords(recordsSettled.value.meta.total);
         }
       }
     } catch (err) {
-      console.error(err);
+      if (seq === loadSeqRef.current) {
+        console.error(err);
+        setAlphaSummary(null);
+        setSummaryError("Terjadi gangguan saat memuat data riwayat absensi.");
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -376,28 +410,8 @@ export function HistoryTab() {
         deptId={departmentId}
         departments={departments}
         showAllMonthsOption={true}
-        onMonthChange={(m) => {
-          setFilterMonth(m);
-          if (m > 0) {
-            setViewMode("range");
-            const mm = String(m).padStart(2, "0");
-            const lastDay = new Date(filterYear, m, 0).getDate();
-            setDateFrom(`${filterYear}-${mm}-01`);
-            setDateTo(
-              `${filterYear}-${mm}-${String(lastDay).padStart(2, "0")}`,
-            );
-          }
-        }}
-        onYearChange={(y) => {
-          setFilterYear(y);
-          if (filterMonth > 0) {
-            setViewMode("range");
-            const mm = String(filterMonth).padStart(2, "0");
-            const lastDay = new Date(y, filterMonth, 0).getDate();
-            setDateFrom(`${y}-${mm}-01`);
-            setDateTo(`${y}-${mm}-${String(lastDay).padStart(2, "0")}`);
-          }
-        }}
+        onMonthChange={(m) => applyMonthlyView(m, filterYear)}
+        onYearChange={(y) => applyMonthlyView(filterMonth, y)}
         onDeptChange={setDepartmentId}
       />
 
@@ -740,20 +754,41 @@ export function HistoryTab() {
       <AlphaLeaderboardPanel
         alphaSummary={alphaSummary}
         loading={loading}
+        errorMsg={summaryError}
+        onRefresh={loadData}
         modeLabel={
           viewMode === "daily"
             ? `Harian · ${formatDate(date)}`
-            : `Rentang · ${formatDate(dateFrom)} – ${formatDate(dateTo)}`
+            : viewMode === "monthly"
+              ? filterMonth === 0
+                ? `Tahunan · ${filterYear}`
+                : `Bulanan · ${INDO_MONTHS[filterMonth - 1]} ${filterYear}`
+              : `Rentang · ${formatDate(dateFrom)} – ${formatDate(dateTo)}`
         }
         isDailyMode={viewMode === "daily"}
         onSwitchToMonthly={() => {
-          const m = filterMonth > 0 ? filterMonth : new Date().getMonth() + 1;
-          const mm = String(m).padStart(2, "0");
-          const lastDay = new Date(filterYear, m, 0).getDate();
-          setFilterMonth(m);
-          setViewMode("range");
-          setDateFrom(`${filterYear}-${mm}-01`);
-          setDateTo(`${filterYear}-${mm}-${String(lastDay).padStart(2, "0")}`);
+          const targetMonth =
+            filterMonth > 0 ? filterMonth : new Date().getMonth() + 1;
+          applyMonthlyView(targetMonth, filterYear);
+        }}
+        periodControls={{
+          mode: viewMode,
+          dateFrom,
+          dateTo,
+          month: filterMonth,
+          year: filterYear,
+          onSelectDaily: () => setViewMode("daily"),
+          onSelectMonthly: (m, y) => applyMonthlyView(m, y),
+          onSelectQuickDays: (days) => {
+            setViewMode("range");
+            setDateFrom(getRollingDaysFromDate(todayStr, days));
+            setDateTo(todayStr);
+          },
+          onSelectRange: (from, to) => {
+            setViewMode("range");
+            setDateFrom(from);
+            setDateTo(to);
+          },
         }}
         activeDepartmentId={departmentId}
         activeDepartmentLabel={
@@ -798,6 +833,12 @@ export function HistoryTab() {
             Harian
           </button>
           <button
+            onClick={() => applyMonthlyView(filterMonth, filterYear)}
+            className={`px-4 py-1.5 rounded-lg text-[12px] font-semibold transition-all ${viewMode === "monthly" ? "bg-[#16A34A] text-white shadow-sm" : "text-gray-600 hover:bg-gray-50"}`}
+          >
+            Bulanan
+          </button>
+          <button
             onClick={() => setViewMode("range")}
             className={`px-4 py-1.5 rounded-lg text-[12px] font-semibold transition-all ${viewMode === "range" ? "bg-[#16A34A] text-white shadow-sm" : "text-gray-600 hover:bg-gray-50"}`}
           >
@@ -821,14 +862,20 @@ export function HistoryTab() {
             <input
               type="date"
               value={dateFrom}
-              onChange={(e) => setDateFrom(e.target.value)}
+              onChange={(e) => {
+                setViewMode("range");
+                setDateFrom(e.target.value);
+              }}
               className="text-[12px] font-semibold text-gray-700 bg-transparent focus:outline-none cursor-pointer"
             />
             <span className="text-[12px] text-gray-400 font-semibold">s/d</span>
             <input
               type="date"
               value={dateTo}
-              onChange={(e) => setDateTo(e.target.value)}
+              onChange={(e) => {
+                setViewMode("range");
+                setDateTo(e.target.value);
+              }}
               className="text-[12px] font-semibold text-gray-700 bg-transparent focus:outline-none cursor-pointer"
             />
           </div>
