@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { CheckCircle2, XCircle, Clock, FileText, Trash2, Paperclip, AlertCircle, Calendar, ChevronDown, Search, X, Printer, Edit3 } from 'lucide-react';
+import { CheckCircle2, XCircle, Clock, FileText, Trash2, Paperclip, AlertCircle, Calendar, ChevronDown, Search, X, Printer, Edit3, BarChart3 } from 'lucide-react';
 import { leaveApi, LeaveRequest, departmentApi, DepartmentModel, employeeApi, Employee, specialLeaveApi, SpecialLeaveCategory } from '../../../services/api';
 import { useAuth } from '../../../context/AuthContext';
 import { MonthYearDeptFilter } from '../ui/MonthYearDeptFilter';
 import { LeaveFormPrintModal } from '../ui/LeaveFormPrintModal';
+import { LeaveQuotaMonitorPanel } from './LeaveQuotaMonitorPanel';
 import logoImg from '../../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
 
 type LeaveType = 'cuti' | 'izin' | 'sakit' | 'cuti_khusus';
@@ -162,6 +163,8 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
   const [filterYear, setFilterYear]   = useState<number>(new Date().getFullYear());
 
   const [requests, setRequests] = useState<LeaveRequest[]>([]);
+  const [activeView, setActiveView] = useState<'requests' | 'quota'>('requests');
+  const [quotaRefreshSignal, setQuotaRefreshSignal] = useState(0);
   
   const [filter, setFilter] = useState('Semua');
   const [typeFilter, setTypeFilter] = useState('all');
@@ -217,14 +220,16 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     }
   };
 
-  const loadEmployees = async () => {
+  const loadEmployees = async (preferredId?: string) => {
     setLoadingEmployees(true);
     try {
       const res = await employeeApi.list();
       if (res.success) {
         const sorted = [...res.data].sort((a, b) => a.name.localeCompare(b.name));
         setEmployeesList(sorted);
-        if (sorted.length > 0) {
+        if (preferredId) {
+          setSelectedEmployeeId(preferredId);
+        } else if (sorted.length > 0) {
           setSelectedEmployeeId(sorted[0].id.toString());
         }
       }
@@ -233,6 +238,12 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     } finally {
       setLoadingEmployees(false);
     }
+  };
+
+  const openAddLeaveModalFor = (employeeId?: number) => {
+    setShowAddLeaveModal(true);
+    loadEmployees(employeeId ? String(employeeId) : undefined);
+    loadSpecialCategories();
   };
 
   const handleAddLeaveSubmit = async (e: React.FormEvent) => {
@@ -287,6 +298,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
         setCustomCategoryOther('');
         setAddLeaveError('');
         loadRequests();
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -404,6 +416,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       if (res.success) {
         setRequests(prev => prev.map(r => r.id === id ? res.data : r));
         loadPossibleReturns();
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -424,6 +437,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       if (res.success) {
         setRequests(prev => prev.map(r => r.id === id ? res.data : r));
         loadPossibleReturns();
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -452,6 +466,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       if (res.success) {
         setRequests(prev => prev.map(r => r.id === id ? res.data : r));
         loadPossibleReturns();
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -480,6 +495,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       const res = await leaveApi.delete(id);
       if (res.success) {
         setRequests(prev => prev.filter(r => r.id !== id));
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -493,6 +509,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       const res = await leaveApi.deleteAllProcessed();
       if (res.success) {
         setRequests(prev => prev.filter(r => r.status === 'pending'));
+        setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -505,16 +522,12 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h2 className="text-[16px] font-bold text-gray-900">Pengajuan Cuti & Sakit</h2>
-          <p className="text-[12px] text-gray-400 mt-0.5">Kelola permintaan cuti, sakit, dan cuti khusus karyawan</p>
+          <p className="text-[12px] text-gray-400 mt-0.5">Kelola permintaan cuti, sakit, dan pantau sisa kuota pegawai maupun PJ Bagian</p>
         </div>
         <div className="flex items-center gap-3">
           <button
-            onClick={() => {
-              setShowAddLeaveModal(true);
-              loadEmployees();
-              loadSpecialCategories();
-            }}
-            className="flex items-center gap-1.5 px-4 py-2.5 bg-[#16A34A] text-white rounded-xl text-[12px] font-semibold hover:bg-[#0d9240] transition-all shadow-sm shadow-green-200"
+            onClick={() => openAddLeaveModalFor()}
+            className="flex items-center gap-1.5 px-4 py-2.5 bg-[#16A34A] text-white rounded-xl text-[12px] font-semibold hover:bg-[#0d9240] transition-all shadow-sm shadow-green-200 cursor-pointer"
           >
             + Catat Cuti Pegawai
           </button>
@@ -527,6 +540,72 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
         </div>
       </div>
 
+      {/* Mode Switcher: Daftar Pengajuan vs Pantau Kuota Cuti */}
+      <div className="bg-white rounded-2xl border border-gray-100 p-1.5 shadow-xs inline-flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          onClick={() => setActiveView('requests')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-[12.5px] font-bold transition-all cursor-pointer ${
+            activeView === 'requests'
+              ? 'bg-[#16A34A] text-white shadow-sm'
+              : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+          }`}
+        >
+          <FileText size={14} />
+          <span>Daftar Pengajuan</span>
+          {pending > 0 && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold ${
+                activeView === 'requests'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {pending}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveView('quota')}
+          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-[12.5px] font-bold transition-all cursor-pointer ${
+            activeView === 'quota'
+              ? 'bg-[#16A34A] text-white shadow-sm'
+              : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+          }`}
+        >
+          <BarChart3 size={14} />
+          <span>Pantau Kuota Cuti</span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+              activeView === 'quota'
+                ? 'bg-white/20 text-white'
+                : 'bg-gray-100 text-gray-600'
+            }`}
+          >
+            Pegawai & PJ
+          </span>
+        </button>
+      </div>
+
+      {activeView === 'quota' ? (
+        <LeaveQuotaMonitorPanel
+          departments={departments}
+          refreshSignal={quotaRefreshSignal}
+          onViewRequestsForEmployee={(searchText) => {
+            setFilter('Semua');
+            setTypeFilter('all');
+            setDepartmentId('');
+            setSearchVal(searchText);
+            setSearch(searchText);
+            setActiveView('requests');
+          }}
+          onAddLeaveForEmployee={(employeeId) => {
+            openAddLeaveModalFor(employeeId);
+          }}
+        />
+      ) : (
+        <>
       {/* Catatan Pengingat Tetap (Banner) */}
       <div className="flex items-start gap-3 p-4 bg-green-50 border border-green-100 rounded-2xl">
         <AlertCircle size={18} className="text-[#16A34A] flex-shrink-0 mt-0.5" />
@@ -982,6 +1061,8 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
           );
         })}
       </div>
+        </>
+      )}
 
       {/* Confirm modal (Approve/Reject) */}
       {confirmModal && (

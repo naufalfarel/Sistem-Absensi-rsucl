@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\LeaveRequest;
 use App\Models\Notification;
+use App\Models\Setting;
 use App\Support\LeaveQuotaHelper;
+use Carbon\Carbon;
 use Illuminate\Http\Request;
 
 /**
@@ -64,20 +66,105 @@ class LeaveRequestController extends Controller
             ]);
         }
 
-        // Admin tanpa employee_id: kembalikan kuota seluruh karyawan aktif
-        $employees = \App\Models\Employee::with('user')
+        // Admin tanpa employee_id: kembalikan kuota seluruh pegawai & PJ Bagian aktif
+        $empQuery = \App\Models\Employee::with([
+                'user.pjDepartments',
+                'user.pjBagianDepartment',
+                'department',
+                'position',
+            ])
             ->where('status', 'active')
-            ->get();
+            ->where(function ($q) {
+                $q->whereDoesntHave('user')
+                    ->orWhereHas('user', fn ($uq) => $uq->whereNotIn('role', ['admin', 'super_admin']));
+            });
 
-        $result = $employees->map(function ($emp) use ($now) {
+        if ($request->filled('role') && in_array($request->query('role'), ['employee', 'pj_bagian'], true)) {
+            $roleFilter = $request->query('role');
+            $empQuery->whereHas('user', fn ($uq) => $uq->where('role', $roleFilter));
+        }
+
+        if ($request->filled('department_id')) {
+            $deptId = (int) $request->query('department_id');
+            $empQuery->where(function ($q) use ($deptId) {
+                $q->where('department_id', $deptId)
+                    ->orWhereHas('user', function ($uq) use ($deptId) {
+                        $uq->where('role', 'pj_bagian')
+                            ->where(function ($pq) use ($deptId) {
+                                $pq->where('pj_bagian_department_id', $deptId)
+                                    ->orWhereHas('pjDepartments', fn ($dq) => $dq->where('departments.id', $deptId));
+                            });
+                    });
+            });
+        }
+
+        if ($request->filled('search')) {
+            $search = trim((string) $request->query('search'));
+            $empQuery->where(function ($q) use ($search) {
+                $q->where('nik_ktp', 'like', "%{$search}%")
+                    ->orWhere('nip', 'like', "%{$search}%")
+                    ->orWhereHas('user', fn ($uq) => $uq->where('name', 'like', "%{$search}%"))
+                    ->orWhereHas('department', fn ($dq) => $dq->where('name', 'like', "%{$search}%"));
+            });
+        }
+
+        $employees = $empQuery->get();
+        $bulkQuotas = LeaveQuotaHelper::bulkQuotaInfo($employees, $now);
+
+        $periodStart = LeaveQuotaHelper::currentPeriodStart($now);
+        $periodLabel = $periodStart->copy()->locale('id')->isoFormat('D MMMM YYYY')
+            . ' – '
+            . $periodStart->copy()->addYear()->subDay()->locale('id')->isoFormat('D MMMM YYYY');
+        $defaultQuota = (int) Setting::get('annual_leave_quota_days', '12');
+
+        $result = $employees->map(function ($emp) use ($bulkQuotas) {
+            $user = $emp->user;
+            $role = $user?->role ?? 'employee';
+            $isPj = $role === 'pj_bagian';
+
+            $pjDepts = [];
+            if ($isPj && $user) {
+                if ($user->pjDepartments && $user->pjDepartments->isNotEmpty()) {
+                    $pjDepts = $user->pjDepartments
+                        ->map(fn ($d) => ['id' => $d->id, 'name' => $d->name])
+                        ->values()
+                        ->all();
+                } elseif ($user->pjBagianDepartment) {
+                    $pjDepts = [[
+                        'id' => $user->pjBagianDepartment->id,
+                        'name' => $user->pjBagianDepartment->name,
+                    ]];
+                }
+            }
+
+            $qInfo = $bulkQuotas[$emp->id] ?? [];
+
             return [
-                'employee_id'   => $emp->id,
-                'employee_name' => $emp->user?->name,
-                ...LeaveQuotaHelper::quotaInfo($emp, $now),
+                'employee_id'      => $emp->id,
+                'employee_name'    => $user?->name ?? '-',
+                'nik_ktp'          => $emp->nik_ktp,
+                'nip'              => $emp->nip,
+                'role'             => $role,
+                'is_pj'            => $isPj,
+                'department_id'    => $emp->department_id,
+                'department'       => $emp->department?->name ?? '-',
+                'position'         => $emp->position?->name ?? null,
+                'pj_departments'   => $pjDepts,
+                'is_custom_quota'  => $emp->custom_leave_quota !== null,
+                'profile_picture'  => $user?->profile_picture ? url($user->profile_picture) : null,
+                ...$qInfo,
             ];
-        });
+        })->sortBy(fn ($item) => strtolower((string) $item['employee_name']))->values();
 
-        return response()->json(['success' => true, 'data' => $result]);
+        return response()->json([
+            'success' => true,
+            'data'    => $result,
+            'meta'    => [
+                'period_start'  => $periodStart->toDateString(),
+                'period_label'  => $periodLabel,
+                'default_quota' => $defaultQuota,
+            ],
+        ]);
     }
 
     /**

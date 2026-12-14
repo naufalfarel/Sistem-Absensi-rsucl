@@ -1422,8 +1422,8 @@ export function SettingsTab() {
               </p>
               <p className="text-[11px] text-gray-500 mt-1 leading-relaxed">
                 {enableGpsValidation
-                  ? "Status Aktif: Karyawan wajib berada dalam radius lokasi RSUCL untuk dapat melakukan absensi."
-                  : "Status Nonaktif: Karyawan dapat absen dari mana saja tanpa dibatasi radius GPS (Solusi jika GPS pengguna iOS/iPhone sering melenceng/kabur)."}
+                  ? "Status Aktif: GPS HP wajib aktif dan karyawan harus berada dalam radius lokasi RSUCL untuk melakukan absensi."
+                  : "Status Nonaktif (Bebas Radius): GPS HP tetap wajib diaktifkan untuk mencatat lokasi di peta riwayat, namun karyawan dapat absen tanpa dibatasi radius RS."}
               </p>
             </div>
             <Toggle value={enableGpsValidation} onChange={() => setEnableGpsValidation(!enableGpsValidation)} />

@@ -601,6 +601,38 @@ export interface ScheduleAvailabilitySummary {
   schedules: ScheduleAvailabilityItem[];
 }
 
+export interface AlphaLeaderboardEmployee {
+  employee_id: number;
+  name: string;
+  nik_ktp: string;
+  department_id: number | null;
+  department: string;
+  position?: string | null;
+  profile_picture?: string | null;
+  alpha_count: number;
+  hadir_count: number;
+  terlambat_count: number;
+  cuti_count: number;
+  alpha_dates: string[];
+}
+
+export interface AlphaDepartmentSummary {
+  department_id: number | null;
+  department: string;
+  alpha_count: number;
+  employee_count: number;
+  top_employee_name: string;
+  top_employee_alpha: number;
+}
+
+export interface AlphaSummary {
+  total_alpha: number;
+  affected_employees: number;
+  affected_departments: number;
+  top_employees: AlphaLeaderboardEmployee[];
+  top_departments: AlphaDepartmentSummary[];
+}
+
 /**
  * Hasil reverse geocoding koordinat GPS menjadi nama wilayah administratif.
  */
@@ -885,6 +917,7 @@ export const attendanceApi = {
         cuti: number;
         tidak_lengkap: number;
         schedule_summary?: ScheduleAvailabilitySummary;
+        alpha_summary?: AlphaSummary;
       };
     }>(`/attendance/status-summary?${query.toString()}`);
   },
@@ -949,12 +982,30 @@ export interface LeaveRequest {
 export interface LeaveQuota {
   employee_id: number;
   employee_name?: string;
+  nik_ktp?: string | null;
+  nip?: string | null;
+  role?: "employee" | "pj_bagian" | string;
+  is_pj?: boolean;
+  department_id?: number | null;
+  department?: string | null;
+  position?: string | null;
+  pj_departments?: Array<{ id: number; name: string }>;
+  is_custom_quota?: boolean;
+  profile_picture?: string | null;
+  sakit_days?: number;
+  cuti_khusus_days?: number;
   quota: number; // Total hari kuota per tahun
   used: number; // Hari cuti yang sudah DISETUJUI (approved)
   pending: number; // Hari cuti yang masih MENUNGGU persetujuan
   remaining: number; // Sisa hari yang masih BISA diajukan (quota - committed)
   period_start: string; // Tanggal mulai periode berjalan (YYYY-MM-DD)
   period_label: string; // Label periode (contoh: "1 April 2026 – 31 Maret 2027")
+}
+
+export interface LeaveQuotaMeta {
+  period_start: string;
+  period_label: string;
+  default_quota: number;
 }
 
 /**
@@ -1003,7 +1054,11 @@ export const leaveApi = {
     api.delete<{ success: boolean }>("/leave-requests/all-processed"),
   // Mengambil info kuota cuti tahunan (karyawan: milik sendiri; admin: semua atau ?employee_id=X)
   quota: (employeeId?: number) =>
-    api.get<{ success: boolean; data: LeaveQuota | LeaveQuota[] }>(
+    api.get<{
+      success: boolean;
+      data: LeaveQuota | LeaveQuota[];
+      meta?: LeaveQuotaMeta;
+    }>(
       "/leave-requests/quota" +
         (employeeId ? `?employee_id=${employeeId}` : ""),
     ),
@@ -2508,6 +2563,18 @@ export const resignationApi = {
       message: string;
       data: ResignationRequest;
     }>('/resignation-requests/admin-record', formData);
+  },
+
+  /**
+   * Admin/Super Admin mengubah tanggal pengajuan / tanggal efektif pengunduran diri
+   * jika ada kekeliruan input dari pegawai.
+   */
+  updateDates: (id: number, payload: { effective_date: string; request_date?: string }) => {
+    return api.put<{
+      success: boolean;
+      message: string;
+      data: ResignationRequest;
+    }>(`/resignation-requests/${id}/dates`, payload);
   },
 };
 

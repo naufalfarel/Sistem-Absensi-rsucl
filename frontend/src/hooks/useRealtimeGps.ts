@@ -16,6 +16,11 @@ export interface RealtimeGpsOptions {
   maxLocationAgeMs?: number;
 }
 
+export interface AcquirePositionOptions {
+  enforceAccuracyLimit?: boolean;
+  maxAgeMs?: number;
+}
+
 const GPS_ACQUISITION_TIMEOUT_MS = 20_000;
 
 function positionToCoords(pos: GeolocationPosition): LocationCoords | null {
@@ -34,6 +39,7 @@ function positionToCoords(pos: GeolocationPosition): LocationCoords | null {
     lat > 90 ||
     lng < -180 ||
     lng > 180 ||
+    (Math.abs(lat) < 0.00001 && Math.abs(lng) < 0.00001) ||
     accuracy <= 0
   ) {
     return null;
@@ -104,6 +110,7 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
 
   const bestLocationRef = useRef<LocationCoords | null>(null);
   const pendingOutlierRef = useRef<LocationCoords | null>(null);
+  const persistentWatchIdRef = useRef<number | null>(null);
   const acquisitionPromiseRef = useRef<Promise<LocationCoords> | null>(null);
   const acquisitionCleanupRef = useRef<(() => void) | null>(null);
   const freshnessTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,10 +188,22 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
         }
       } else if (candidate.accuracy < current.accuracy) {
         accepted = true;
+      } else if (currentAge > maxAge && candidate.timestamp > current.timestamp) {
+        // Jika bacaan sebelumnya sudah kedaluwarsa, tetap segarkan dengan sampel terbaru
+        // selama akurasi tidak memburuk drastis agar peta/timer tidak macet.
+        if (
+          candidate.accuracy <= maxAcc ||
+          candidate.accuracy <= Math.max(maxAcc * 1.5, current.accuracy * 1.15)
+        ) {
+          accepted = true;
+        }
       } else if (
-        candidate.accuracy <= maxAcc &&
-        currentAge > maxAge
+        current.accuracy > maxAcc &&
+        candidate.timestamp > current.timestamp &&
+        candidate.accuracy <= Math.max(maxAcc * 1.5, current.accuracy * 1.15)
       ) {
+        // Saat posisi saat ini masih kasar (mis. ±1414 m BTS di iPhone), terima pembaruan
+        // terbaru agar usia bacaan tidak membeku dan cepat turun begitu Wi-Fi/GPS mengunci.
         accepted = true;
       } else if (
         candidate.accuracy <= maxAcc &&
@@ -207,13 +226,58 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
       setErrorMsg(
         candidate.accuracy <= maxAcc
           ? null
-          : `Akurasi GPS masih rendah (±${candidate.accuracy} m, maks ±${maxAcc} m). Menunggu sinyal yang lebih presisi.`,
+          : candidate.accuracy >= 500
+            ? `Lokasi masih perkiraan jaringan (±${candidate.accuracy} m). Nyalakan Wi-Fi & Lokasi Tepat di Pengaturan HP.`
+            : `Akurasi GPS masih rendah (±${candidate.accuracy} m, maks ±${maxAcc} m). Menunggu sinyal yang lebih presisi.`,
       );
     }
     return candidate;
   }, [scheduleFreshnessExpiry]);
 
-  const acquireFreshPosition = useCallback((): Promise<LocationCoords> => {
+  const stopBackgroundWatch = useCallback(() => {
+    if (
+      persistentWatchIdRef.current !== null &&
+      typeof navigator !== "undefined" &&
+      navigator.geolocation
+    ) {
+      navigator.geolocation.clearWatch(persistentWatchIdRef.current);
+      persistentWatchIdRef.current = null;
+    }
+  }, []);
+
+  const startBackgroundWatch = useCallback(() => {
+    if (
+      !mountedRef.current ||
+      persistentWatchIdRef.current !== null ||
+      typeof navigator === "undefined" ||
+      !navigator.geolocation
+    ) {
+      return;
+    }
+
+    persistentWatchIdRef.current = navigator.geolocation.watchPosition(
+      (pos) => {
+        updatePosition(pos);
+      },
+      (err) => {
+        if (err.code === 1 && mountedRef.current) {
+          setErrorMsg(geolocationErrorMessage(err));
+          setGpsActive(false);
+          setLoading(false);
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 15_000,
+        maximumAge: 0,
+      },
+    );
+  }, [updatePosition]);
+
+  const acquireFreshPosition = useCallback((acquireOpts?: AcquirePositionOptions): Promise<LocationCoords> => {
+    const enforceAccuracyLimit = acquireOpts?.enforceAccuracyLimit ?? true;
+    const requestedMaxAgeMs = acquireOpts?.maxAgeMs;
+
     if (acquisitionPromiseRef.current) {
       return acquisitionPromiseRef.current;
     }
@@ -234,7 +298,17 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
       setErrorMsg(null);
     }
 
-    let bestCandidate: LocationCoords | null = null;
+    const effectiveMaxAgeMs =
+      requestedMaxAgeMs && Number.isFinite(requestedMaxAgeMs) && requestedMaxAgeMs > 0
+        ? requestedMaxAgeMs
+        : limitsRef.current.maxLocationAgeMs;
+    const initialCached = bestLocationRef.current;
+    let bestCandidate: LocationCoords | null =
+      !enforceAccuracyLimit &&
+      initialCached &&
+      isLocationUsable(initialCached, Date.now(), Number.POSITIVE_INFINITY, effectiveMaxAgeMs)
+        ? initialCached
+        : null;
     let preferredCandidate: LocationCoords | null = null;
     let temporaryWatchId: number | null = null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -269,12 +343,13 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
           setLoading(false);
         }
 
-        const { maxAccuracyMeters: maxAcc, maxLocationAgeMs: maxAge } = limitsRef.current;
+        const { maxAccuracyMeters: maxAcc } = limitsRef.current;
+        const effectiveMaxAcc = enforceAccuracyLimit ? maxAcc : Number.POSITIVE_INFINITY;
         const usableCoords = message
           ? null
-          : coords && isLocationUsable(coords, Date.now(), maxAcc, maxAge)
+          : coords && isLocationUsable(coords, Date.now(), effectiveMaxAcc, effectiveMaxAgeMs)
             ? coords
-            : bestCandidate && isLocationUsable(bestCandidate, Date.now(), maxAcc, maxAge)
+            : bestCandidate && isLocationUsable(bestCandidate, Date.now(), effectiveMaxAcc, effectiveMaxAgeMs)
               ? bestCandidate
               : null;
 
@@ -287,6 +362,7 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
             setFreshnessClock(Date.now());
             scheduleFreshnessExpiry(usableCoords);
             setErrorMsg(null);
+            startBackgroundWatch();
           }
           resolve(usableCoords);
           return;
@@ -294,31 +370,64 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
 
         const finalMessage =
           message ??
-          (bestCandidate
-            ? `Akurasi GPS baru ±${bestCandidate.accuracy} m. Diperlukan maksimal ±${maxAcc} m; coba dekat jendela atau area terbuka.`
+          (bestCandidate && enforceAccuracyLimit
+            ? bestCandidate.accuracy >= 500
+              ? `Akurasi lokasi masih ±${bestCandidate.accuracy} m (perkiraan jaringan BTS). Di iPhone, nyalakan Wi-Fi & aktifkan 'Lokasi Tepat' untuk Safari di Pengaturan → Layanan Lokasi, lalu coba lagi.`
+              : `Akurasi GPS baru ±${bestCandidate.accuracy} m. Diperlukan maksimal ±${maxAcc} m; nyalakan Wi-Fi atau coba di dekat jendela.`
             : "Lokasi GPS belum terbaca. Pastikan GPS dan Lokasi Presisi aktif, lalu coba kembali.");
+        const fallbackCoords = bestCandidate ?? bestLocationRef.current;
         if (mountedRef.current) {
-          setGpsActive(false);
+          if (bestCandidate && (!bestLocationRef.current || bestCandidate.accuracy <= bestLocationRef.current.accuracy || bestCandidate.timestamp > bestLocationRef.current.timestamp)) {
+            bestLocationRef.current = bestCandidate;
+            setLocation(bestCandidate);
+            setFreshnessClock(Date.now());
+            scheduleFreshnessExpiry(bestCandidate);
+          }
+          // Pertahankan gpsActive = true bila perangkat tetap mengirim koordinat (bukan izin ditolak)
+          // agar indikator tidak menampilkan "Mencari..." padahal pembacaan kasar sudah tampil.
+          const isPermissionDenied = Boolean(message && message.includes("Izin lokasi ditolak"));
+          setGpsActive(!isPermissionDenied && Boolean(fallbackCoords));
           setErrorMsg(finalMessage);
+          startBackgroundWatch();
         }
         reject(new Error(finalMessage));
       };
+
+      // Hentikan watch latar belakang sementara agar Safari/iOS WebKit memulai sesi CoreLocation presisi yang bersih.
+      stopBackgroundWatch();
 
       acquisitionCleanupRef.current = () => finish(
         undefined,
         "Pengambilan lokasi dibatalkan karena halaman ditutup.",
       );
 
+      // Pada mode bebas radius / dinas luar, jika koordinat segar sudah ada di cache hook,
+      // beri waktu singkat 1.5 detik untuk mengecek izin / sampel baru sebelum menyelesaikannya.
+      if (!enforceAccuracyLimit && bestCandidate) {
+        singleFixTimeoutId = setTimeout(() => {
+          singleFixTimeoutId = null;
+          if (
+            bestCandidate &&
+            isLocationUsable(bestCandidate, Date.now(), Number.POSITIVE_INFINITY, effectiveMaxAgeMs)
+          ) {
+            finish(bestCandidate);
+          }
+        }, 1_500);
+      }
+
       temporaryWatchId = navigator.geolocation.watchPosition(
         (position) => {
-          const candidate = updatePosition(position);
+          const candidate =
+            updatePosition(position) ??
+            (!enforceAccuracyLimit ? positionToCoords(position) : null);
           if (!candidate) return;
 
-          const { maxAccuracyMeters: maxAcc, maxLocationAgeMs: maxAge } = limitsRef.current;
+          const { maxAccuracyMeters: maxAcc } = limitsRef.current;
+          const effectiveMaxAcc = enforceAccuracyLimit ? maxAcc : Number.POSITIVE_INFINITY;
 
           if (
             !bestCandidate ||
-            !isLocationUsable(bestCandidate, Date.now(), maxAcc, maxAge) ||
+            !isLocationUsable(bestCandidate, Date.now(), effectiveMaxAcc, effectiveMaxAgeMs) ||
             candidate.accuracy < bestCandidate.accuracy ||
             (candidate.accuracy === bestCandidate.accuracy &&
               candidate.timestamp > bestCandidate.timestamp)
@@ -328,20 +437,20 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
 
           // Beberapa versi Safari/iOS hanya mengirim satu pembacaan meskipun
           // watchPosition masih aktif. Beri kesempatan 5 detik untuk sampel
-          // kedua; setelah itu gunakan fix tunggal terbaik bila tetap segar dan
-          // memenuhi batas akurasi. Ini mencegah iPhone selalu menunggu 20 detik
-          // lalu kehilangan fix pertama karena sudah kedaluwarsa.
+          // kedua (atau 1.5 detik pada mode bebas radius); setelah itu gunakan
+          // fix tunggal terbaik bila tetap segar dan memenuhi batas akurasi.
           if (
-            candidate.accuracy <= maxAcc &&
+            candidate.accuracy <= effectiveMaxAcc &&
             singleFixTimeoutId === null
           ) {
             singleFixTimeoutId = setTimeout(() => {
               singleFixTimeoutId = null;
               const limits = limitsRef.current;
-              if (bestCandidate && isLocationUsable(bestCandidate, Date.now(), limits.maxAccuracyMeters, limits.maxLocationAgeMs)) {
+              const checkMaxAcc = enforceAccuracyLimit ? limits.maxAccuracyMeters : Number.POSITIVE_INFINITY;
+              if (bestCandidate && isLocationUsable(bestCandidate, Date.now(), checkMaxAcc, effectiveMaxAgeMs)) {
                 finish(bestCandidate);
               }
-            }, 5_000);
+            }, enforceAccuracyLimit ? 5_000 : 1_500);
           }
 
           // Konfirmasi fix presisi dengan bacaan kedua yang konsisten agar satu
@@ -349,7 +458,7 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
           // hanya memberi satu fix (umum pada iOS), fix terbaik tetap dapat
           // digunakan ketika batas waktu berakhir.
           if (candidate.accuracy <= GPS_PREFERRED_ACCURACY_METERS) {
-            if (preferredCandidate && isLocationUsable(preferredCandidate, Date.now(), maxAcc, maxAge)) {
+            if (preferredCandidate && isLocationUsable(preferredCandidate, Date.now(), effectiveMaxAcc, effectiveMaxAgeMs)) {
               const consistencyRadius = Math.max(
                 25,
                 (preferredCandidate.accuracy + candidate.accuracy) / 2 + 10,
@@ -383,6 +492,23 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
         },
       );
 
+      // Pada iOS Safari, satu getCurrentPosition terpisah membantu membangunkan daemon Wi-Fi/GPS lebih cepat.
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          updatePosition(position);
+        },
+        (err) => {
+          if (err.code === 1) {
+            finish(undefined, geolocationErrorMessage(err));
+          }
+        },
+        {
+          enableHighAccuracy: true,
+          timeout: 8_000,
+          maximumAge: 0,
+        },
+      );
+
       timeoutId = setTimeout(() => {
           finish(bestCandidate ?? undefined);
       }, GPS_ACQUISITION_TIMEOUT_MS);
@@ -390,9 +516,9 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
 
     acquisitionPromiseRef.current = promise;
     return promise;
-  }, [scheduleFreshnessExpiry, updatePosition]);
+  }, [scheduleFreshnessExpiry, startBackgroundWatch, stopBackgroundWatch, updatePosition]);
 
-  // Pertahankan kontrak lama sebagai aksi fire-and-forget untuk kartu dashboard.
+  // Pertahankan kontrak lama () => void sebagai aksi fire-and-forget untuk kartu dashboard.
   // Alur absensi yang perlu menunggu hasil memakai acquireFreshPosition().
   const refreshLocation = useCallback(() => {
     void acquireFreshPosition().catch(() => undefined);
@@ -429,32 +555,23 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
     );
 
     // 2. Jalankan watchPosition di latar belakang agar koordinat selalu realtime & tidak kedaluwarsa
-    const persistentWatchId = navigator.geolocation.watchPosition(
-      (pos) => {
-        updatePosition(pos);
-      },
-      (err) => {
-        if (err.code === 1) {
-          setErrorMsg(geolocationErrorMessage(err));
-          setGpsActive(false);
-          setLoading(false);
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 15_000,
-        maximumAge: 0,
-      },
-    );
+    startBackgroundWatch();
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !acquisitionPromiseRef.current) {
+        const current = bestLocationRef.current;
+        if (!current || current.accuracy > limitsRef.current.maxAccuracyMeters) {
+          // Saat user kembali dari Pengaturan iPhone (setelah menyalakan Wi-Fi / Lokasi Tepat),
+          // restart watch bersih agar Safari tidak bertahan pada cache perkiraan BTS lama.
+          stopBackgroundWatch();
+          startBackgroundWatch();
+        }
         navigator.geolocation.getCurrentPosition(
           (pos) => updatePosition(pos),
           () => undefined,
           {
             enableHighAccuracy: true,
-            timeout: 5_000,
+            timeout: 8_000,
             maximumAge: 0,
           },
         );
@@ -466,7 +583,7 @@ export function useRealtimeGps(options?: RealtimeGpsOptions) {
 
     return () => {
       mountedRef.current = false;
-      navigator.geolocation.clearWatch(persistentWatchId);
+      stopBackgroundWatch();
       acquisitionCleanupRef.current?.();
       acquisitionPromiseRef.current = null;
       if (freshnessTimeoutRef.current !== null) {

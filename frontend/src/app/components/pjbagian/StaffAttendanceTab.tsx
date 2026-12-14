@@ -4,9 +4,15 @@ import {
   Eye, Building2, UserCheck, AlertTriangle, ChevronLeft, ChevronRight, X, Image as ImageIcon,
   FileSpreadsheet, Download
 } from 'lucide-react';
-import { attendanceApi, AttendanceRecord, departmentApi } from '../../../services/api';
+import {
+  attendanceApi,
+  AttendanceRecord,
+  departmentApi,
+  AlphaSummary,
+} from '../../../services/api';
 import { MonthYearDeptFilter, INDO_MONTHS } from '../ui/MonthYearDeptFilter';
 import { AttendanceLocationMap } from '../ui/AttendanceLocationMap';
+import { AlphaLeaderboardPanel } from '../ui/AlphaLeaderboardPanel';
 import * as XLSX from 'xlsx';
 // @ts-ignore
 import XLSXStyle from 'xlsx-js-style';
@@ -72,6 +78,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
 
   // Search & Status Filters
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [appliedSearch, setAppliedSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
   // Pagination
@@ -92,6 +99,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
     cuti: 0,
     tidak_lengkap: 0
   });
+  const [alphaSummary, setAlphaSummary] = useState<AlphaSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [exporting, setExporting] = useState<boolean>(false);
 
@@ -151,8 +159,8 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
       params.department_id = selectedDeptId;
     }
 
-    if (searchQuery.trim()) {
-      params.search = searchQuery.trim();
+    if (appliedSearch.trim()) {
+      params.search = appliedSearch.trim();
     }
 
     if (statusFilter !== 'all') {
@@ -189,6 +197,7 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
 
       if (summaryRes.success && summaryRes.data) {
         setSummary(summaryRes.data);
+        setAlphaSummary(summaryRes.data.alpha_summary ?? null);
       }
     } catch (err) {
       console.error('Gagal mengambil data absensi staf:', err);
@@ -199,12 +208,17 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
 
   useEffect(() => {
     fetchData();
-  }, [filterMode, filterMonth, filterYear, selectedDeptId, selectedDate, dateFrom, dateTo, statusFilter, currentPage]);
+  }, [filterMode, filterMonth, filterYear, selectedDeptId, selectedDate, dateFrom, dateTo, statusFilter, appliedSearch, currentPage]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmed = searchQuery.trim();
     setCurrentPage(1);
-    fetchData();
+    if (trimmed === appliedSearch) {
+      fetchData();
+    } else {
+      setAppliedSearch(trimmed);
+    }
   };
 
   const escapeHtml = (value: unknown): string => {
@@ -494,6 +508,50 @@ export function StaffAttendanceTab({ user }: StaffAttendanceTabProps) {
           </div>
         </div>
       </div>
+
+      {/* Peringkat Alpha Terbanyak (Per Akun & Unit Bagian yang Diawasi) */}
+      <AlphaLeaderboardPanel
+        alphaSummary={alphaSummary}
+        loading={loading}
+        modeLabel={activePeriodText}
+        isDailyMode={filterMode === 'daily'}
+        onSwitchToMonthly={() => {
+          setFilterMode('monthly');
+          setCurrentPage(1);
+        }}
+        activeDepartmentId={selectedDeptId === 'all' ? '' : selectedDeptId}
+        activeDepartmentLabel={
+          selectedDeptId !== 'all'
+            ? departments.find((d) => String(d.id) === String(selectedDeptId))?.name
+            : undefined
+        }
+        activeSearch={appliedSearch}
+        onSelectEmployee={(emp) => {
+          const nextQuery = emp.nik_ktp && emp.nik_ktp !== '-' ? emp.nik_ktp : emp.name;
+          setSearchQuery(nextQuery);
+          setAppliedSearch(nextQuery);
+          setStatusFilter('alpha');
+          setCurrentPage(1);
+        }}
+        onSelectDepartment={(dept) => {
+          if (dept.department_id === null) return;
+          const nextDept = String(dept.department_id);
+          if (selectedDeptId === nextDept) {
+            setSelectedDeptId('all');
+          } else {
+            setSelectedDeptId(nextDept);
+            setStatusFilter('alpha');
+          }
+          setCurrentPage(1);
+        }}
+        onResetAlphaFilters={() => {
+          setSearchQuery('');
+          setAppliedSearch('');
+          setSelectedDeptId('all');
+          setStatusFilter('all');
+          setCurrentPage(1);
+        }}
+      />
 
       {/* ── FILTER TOOLBAR UTAMA ────────────────────────────────────────── */}
       <div className="bg-white rounded-3xl p-5 border border-gray-150 shadow-xs space-y-4">

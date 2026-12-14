@@ -83,6 +83,103 @@ class AttendanceController extends Controller
     }
 
     /**
+     * Memvalidasi GPS untuk check-in/check-out. Koordinat wajib selalu tersedia agar posisi
+     * terekam di peta riwayat; pembatasan radius & akurasi ketat hanya berlaku jika geofence aktif
+     * dan pegawai tidak sedang dinas luar / surat tugas.
+     *
+     * @return array{error?: JsonResponse, latitude?: float, longitude?: float, accuracy?: ?float, distance?: float, is_within_geofence?: bool}
+     */
+    private function resolveAttendanceGps(
+        Employee $employee,
+        Request $request,
+        Carbon $now,
+        bool $enableGpsValidation,
+        bool $isGpsExempt,
+        string $actionLabel
+    ): array {
+        $clientLat = $request->input('latitude');
+        $clientLng = $request->input('longitude');
+        $clientAcc = $request->input('accuracy');
+        $locationTimestamp = $request->input('location_timestamp');
+
+        if (! $enableGpsValidation || $isGpsExempt) {
+            $gpsPresence = AttendanceRules::validateActiveGpsPresence($clientLat, $clientLng, $clientAcc);
+            if (! $gpsPresence['valid']) {
+                \Illuminate\Support\Facades\Log::warning("{$actionLabel} ditolak karena GPS tidak aktif.", [
+                    'employee_id' => $employee->id,
+                    'code' => $gpsPresence['code'],
+                    'is_gps_exempt' => $isGpsExempt,
+                    'gps_validation_enabled' => $enableGpsValidation,
+                ]);
+
+                return ['error' => $this->gpsQualityErrorResponse($gpsPresence)];
+            }
+
+            $refLat = (float) Setting::get('hospital_latitude', Setting::get('hospital_lat', '5.552740480177099'));
+            $refLng = (float) Setting::get('hospital_longitude', Setting::get('hospital_lng', '95.33486560781716'));
+            $distance = AttendanceRules::haversineDistanceMeters(
+                $gpsPresence['latitude'],
+                $gpsPresence['longitude'],
+                $refLat,
+                $refLng
+            );
+
+            return [
+                'latitude' => $gpsPresence['latitude'],
+                'longitude' => $gpsPresence['longitude'],
+                'accuracy' => $gpsPresence['accuracy'],
+                'distance' => $distance,
+                'is_within_geofence' => true,
+            ];
+        }
+
+        $gpsResult = AttendanceRules::validateGpsReading(
+            $clientLat,
+            $clientLng,
+            $clientAcc,
+            $locationTimestamp,
+            $now
+        );
+
+        if (! $gpsResult['valid']) {
+            \Illuminate\Support\Facades\Log::warning("{$actionLabel} ditolak karena kualitas GPS.", [
+                'employee_id' => $employee->id,
+                'code' => $gpsResult['code'],
+                'accuracy' => $clientAcc,
+            ]);
+
+            return ['error' => $this->gpsQualityErrorResponse($gpsResult)];
+        }
+
+        $assessment = AttendanceRules::evaluateGeofence(
+            $gpsResult['latitude'],
+            $gpsResult['longitude'],
+            $gpsResult['accuracy']
+        );
+
+        if (! $assessment['is_within']) {
+            \Illuminate\Support\Facades\Log::warning(sprintf(
+                '%s GPS ditolak: status=%s, jarak=%.0fm, akurasi=+/-%.0fm, radius=%.0fm.',
+                $actionLabel,
+                $assessment['status'],
+                $assessment['distance_meters'],
+                $assessment['accuracy_meters'],
+                $assessment['radius_meters']
+            ));
+
+            return ['error' => $this->geofenceErrorResponse($assessment)];
+        }
+
+        return [
+            'latitude' => $gpsResult['latitude'],
+            'longitude' => $gpsResult['longitude'],
+            'accuracy' => $gpsResult['accuracy'],
+            'distance' => $assessment['distance_meters'],
+            'is_within_geofence' => true,
+        ];
+    }
+
+    /**
      * GET /api/attendance/today
      *
      * Mengambil status absensi hari ini milik karyawan yang sedang login.
@@ -479,81 +576,37 @@ class AttendanceController extends Controller
         // Tentukan tipe shift harian
         $shiftType = AttendanceRules::shiftTypeFor($employee, $now);
 
-        // 5. Validasi Geofence (menggunakan rumus Matematika Haversine)
-        $clientLat = $request->input('latitude');
-        $clientLng = $request->input('longitude');
-        $clientAcc = $request->input('accuracy');
-        $locationTimestamp = $request->input('location_timestamp');
-
+        // 5. Validasi GPS & Geofence (koordinat wajib selalu aktif untuk peta riwayat)
         $enableGpsValidation = (Setting::get('enable_gps_validation', '1') !== '0');
-        $isWithinGeofence = false;
-        $distance = null;
 
-        // ── PENGECEKAN DINAS LUAR (Surat Tugas) — Harus dilakukan SEBELUM validasi GPS ──
-        // Jika pegawai punya Surat Tugas aktif hari ini, GPS validation dilewati.
-        // Foto + koordinat tetap dikirim dan disimpan sebagai log.
+        // ── PENGECEKAN DINAS LUAR (Surat Tugas) ──
         $activeDinasLuarLetter = $employee->approvedAssignmentLetterOn(Carbon::today('Asia/Jakarta'));
         $isDinasLuar = ($activeDinasLuarLetter !== null);
         $isGpsExempt = AttendanceRules::isExemptFromGps($employee, $now);
 
-        if (! $enableGpsValidation || $isGpsExempt) {
-            // GPS nonaktif/dinas luar: koordinat bersifat audit dan tidak boleh
-            // menghalangi absensi.
-            $isWithinGeofence = true;
-            if (is_numeric($clientLat) && is_numeric($clientLng)) {
-                $refLat = (float) Setting::get('hospital_latitude', Setting::get('hospital_lat', '5.552740480177099'));
-                $refLng = (float) Setting::get('hospital_longitude', Setting::get('hospital_lng', '95.33486560781716'));
-                $distance = AttendanceRules::haversineDistanceMeters(
-                    (float) $clientLat,
-                    (float) $clientLng,
-                    $refLat,
-                    $refLng
-                );
-            }
-
-            if ($isDinasLuar) {
-                \Illuminate\Support\Facades\Log::info(
-                    "Dinas luar bypass GPS for employee #{$employee->id}: {$activeDinasLuarLetter->title} (ID: {$activeDinasLuarLetter->id})"
-                );
-            }
-        } else {
-            $gpsResult = AttendanceRules::validateGpsReading(
-                $clientLat,
-                $clientLng,
-                $clientAcc,
-                $locationTimestamp,
-                $now
+        if ($isDinasLuar) {
+            \Illuminate\Support\Facades\Log::info(
+                "Dinas luar bypass geofence for employee #{$employee->id}: {$activeDinasLuarLetter->title} (ID: {$activeDinasLuarLetter->id})"
             );
-
-            if (! $gpsResult['valid']) {
-                \Illuminate\Support\Facades\Log::warning('Check-in ditolak karena kualitas GPS.', [
-                    'employee_id' => $employee->id,
-                    'code' => $gpsResult['code'],
-                    'accuracy' => $clientAcc,
-                ]);
-
-                return $this->gpsQualityErrorResponse($gpsResult);
-            }
-
-            $clientLat = $gpsResult['latitude'];
-            $clientLng = $gpsResult['longitude'];
-            $clientAcc = $gpsResult['accuracy'];
-            $assessment = AttendanceRules::evaluateGeofence($clientLat, $clientLng, $clientAcc);
-            $distance = $assessment['distance_meters'];
-            $isWithinGeofence = $assessment['is_within'];
-
-            if (! $isWithinGeofence) {
-                \Illuminate\Support\Facades\Log::warning(sprintf(
-                    'Check-in GPS ditolak: status=%s, jarak=%.0fm, akurasi=+/-%.0fm, radius=%.0fm.',
-                    $assessment['status'],
-                    $assessment['distance_meters'],
-                    $assessment['accuracy_meters'],
-                    $assessment['radius_meters']
-                ));
-
-                return $this->geofenceErrorResponse($assessment);
-            }
         }
+
+        $gpsResolution = $this->resolveAttendanceGps(
+            $employee,
+            $request,
+            $now,
+            $enableGpsValidation,
+            $isGpsExempt,
+            'Check-in'
+        );
+        if (isset($gpsResolution['error'])) {
+            return $gpsResolution['error'];
+        }
+
+        $clientLat = $gpsResolution['latitude'];
+        $clientLng = $gpsResolution['longitude'];
+        $clientAcc = $gpsResolution['accuracy'];
+        $distance = $gpsResolution['distance'];
+        $isWithinGeofence = $gpsResolution['is_within_geofence'];
 
         // 6. Tentukan status ketepatan waktu check-in
         $today = today()->toDateString();
@@ -858,67 +911,27 @@ class AttendanceController extends Controller
         // Tentukan tipe shift harian
         $shiftType = AttendanceRules::shiftTypeFor($employee, $shiftDate);
 
-        // 3. Validasi Geofence (Haversine)
-        $clientLat = $request->input('latitude');
-        $clientLng = $request->input('longitude');
-        $clientAcc = $request->input('accuracy');
-        $locationTimestamp = $request->input('location_timestamp');
-
+        // 3. Validasi GPS & Geofence (koordinat wajib selalu aktif untuk peta riwayat)
         $enableGpsValidation = (Setting::get('enable_gps_validation', '1') !== '0');
         $isGpsExempt = AttendanceRules::isExemptFromGps($employee, $shiftDate);
-        $isWithinGeofence = false;
-        $distance = null;
 
-        if (! $enableGpsValidation || $isGpsExempt) {
-            $isWithinGeofence = true;
-            if (is_numeric($clientLat) && is_numeric($clientLng)) {
-                $refLat = (float) Setting::get('hospital_latitude', Setting::get('hospital_lat', '5.552740480177099'));
-                $refLng = (float) Setting::get('hospital_longitude', Setting::get('hospital_lng', '95.33486560781716'));
-                $distance = AttendanceRules::haversineDistanceMeters(
-                    (float) $clientLat,
-                    (float) $clientLng,
-                    $refLat,
-                    $refLng
-                );
-            }
-        } else {
-            $gpsResult = AttendanceRules::validateGpsReading(
-                $clientLat,
-                $clientLng,
-                $clientAcc,
-                $locationTimestamp,
-                $now
-            );
-
-            if (! $gpsResult['valid']) {
-                \Illuminate\Support\Facades\Log::warning('Check-out ditolak karena kualitas GPS.', [
-                    'employee_id' => $employee->id,
-                    'code' => $gpsResult['code'],
-                    'accuracy' => $clientAcc,
-                ]);
-
-                return $this->gpsQualityErrorResponse($gpsResult);
-            }
-
-            $clientLat = $gpsResult['latitude'];
-            $clientLng = $gpsResult['longitude'];
-            $clientAcc = $gpsResult['accuracy'];
-            $assessment = AttendanceRules::evaluateGeofence($clientLat, $clientLng, $clientAcc);
-            $distance = $assessment['distance_meters'];
-            $isWithinGeofence = $assessment['is_within'];
-
-            if (! $isWithinGeofence) {
-                \Illuminate\Support\Facades\Log::warning(sprintf(
-                    'Check-out GPS ditolak: status=%s, jarak=%.0fm, akurasi=+/-%.0fm, radius=%.0fm.',
-                    $assessment['status'],
-                    $assessment['distance_meters'],
-                    $assessment['accuracy_meters'],
-                    $assessment['radius_meters']
-                ));
-
-                return $this->geofenceErrorResponse($assessment);
-            }
+        $gpsResolution = $this->resolveAttendanceGps(
+            $employee,
+            $request,
+            $now,
+            $enableGpsValidation,
+            $isGpsExempt,
+            'Check-out'
+        );
+        if (isset($gpsResolution['error'])) {
+            return $gpsResolution['error'];
         }
+
+        $clientLat = $gpsResolution['latitude'];
+        $clientLng = $gpsResolution['longitude'];
+        $clientAcc = $gpsResolution['accuracy'];
+        $distance = $gpsResolution['distance'];
+        $isWithinGeofence = $gpsResolution['is_within_geofence'];
 
         // Tentukan waktu check-out
         $now = Carbon::now('Asia/Jakarta');
@@ -1633,10 +1646,20 @@ class AttendanceController extends Controller
     public function adminStatusSummary(Request $request, AbsenceReconciliationService $absenceService)
     {
         $absenceService->reconcileOutstanding();
-        $targetCarbon = $this->resolveTargetDate($request);
-        $targetDate = $targetCarbon->toDateString();
-        if (! $request->filled('date_from') && $targetCarbon->isToday()) {
-            $absenceService->reconcileDate($targetDate);
+        $todayJakarta = today('Asia/Jakarta')->toDateString();
+
+        if ($request->filled('date_from') && $request->filled('date_to')) {
+            $dateFrom = (string) $request->query('date_from');
+            $dateTo = (string) $request->query('date_to');
+            if ($dateFrom <= $todayJakarta && $dateTo >= $todayJakarta) {
+                $absenceService->reconcileDate($todayJakarta);
+            }
+        } else {
+            $targetCarbon = $this->resolveTargetDate($request);
+            $targetDate = $targetCarbon->toDateString();
+            if ($targetCarbon->isToday()) {
+                $absenceService->reconcileDate($targetDate);
+            }
         }
 
         ['rows' => $rows, 'schedule_summary' => $scheduleSummary] = $this->buildHistoryAndScheduleStats($request, true);
@@ -1666,6 +1689,7 @@ class AttendanceController extends Controller
         }
 
         $totalSemua = $hadir + $telat + $tidakLengkap + $belumHadir + $alpha + $cuti;
+        $alphaSummary = $this->buildAlphaSummary($rows);
 
         return response()->json([
             'success' => true,
@@ -1678,8 +1702,123 @@ class AttendanceController extends Controller
                 'cuti' => $cuti,
                 'tidak_lengkap' => $tidakLengkap,
                 'schedule_summary' => $scheduleSummary,
+                'alpha_summary' => $alphaSummary,
             ],
         ]);
+    }
+
+    /**
+     * Menyusun peringkat pegawai (akun) dan unit kerja dengan jumlah alpha terbanyak
+     * dari baris riwayat pada periode & filter yang aktif.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return array<string, mixed>
+     */
+    private function buildAlphaSummary(array $rows): array
+    {
+        $employees = [];
+        $totalAlpha = 0;
+
+        foreach ($rows as $row) {
+            $emp = $row['employee'] ?? null;
+            if (! is_array($emp) || empty($emp['id'])) {
+                continue;
+            }
+
+            $empId = (int) $emp['id'];
+            if (! isset($employees[$empId])) {
+                $employees[$empId] = [
+                    'employee_id' => $empId,
+                    'name' => (string) ($emp['name'] ?? 'Tanpa Nama'),
+                    'nik_ktp' => (string) ($emp['nik_ktp'] ?? '-'),
+                    'department_id' => isset($emp['department_id']) ? (int) $emp['department_id'] : null,
+                    'department' => (string) ($emp['department'] ?? 'Tanpa Unit'),
+                    'position' => $emp['position'] ?? null,
+                    'profile_picture' => $emp['profile_picture'] ?? null,
+                    'alpha_count' => 0,
+                    'hadir_count' => 0,
+                    'terlambat_count' => 0,
+                    'cuti_count' => 0,
+                    'alpha_dates' => [],
+                    '_alpha_date_map' => [],
+                ];
+            }
+
+            $status = $row['display_status'] ?? ($row['status'] ?? null);
+            if ($status === 'alpha') {
+                $dateStr = ! empty($row['date']) ? (string) $row['date'] : '';
+                if ($dateStr !== '') {
+                    if (isset($employees[$empId]['_alpha_date_map'][$dateStr])) {
+                        continue;
+                    }
+                    $employees[$empId]['_alpha_date_map'][$dateStr] = true;
+                    $employees[$empId]['alpha_dates'][] = $dateStr;
+                }
+                $employees[$empId]['alpha_count']++;
+                $totalAlpha++;
+            } elseif ($status === 'hadir') {
+                $employees[$empId]['hadir_count']++;
+            } elseif ($status === 'telat') {
+                $employees[$empId]['terlambat_count']++;
+            } elseif (in_array($status, ['izin', 'sakit', 'cuti', 'cuti_khusus'], true)) {
+                $employees[$empId]['cuti_count']++;
+            }
+        }
+
+        $alphaEmployees = array_values(array_filter($employees, fn (array $e) => $e['alpha_count'] > 0));
+
+        usort($alphaEmployees, function (array $a, array $b) {
+            if ($b['alpha_count'] !== $a['alpha_count']) {
+                return $b['alpha_count'] <=> $a['alpha_count'];
+            }
+
+            return strcasecmp($a['name'], $b['name']);
+        });
+
+        $departments = [];
+        foreach ($alphaEmployees as &$empEntry) {
+            rsort($empEntry['alpha_dates']);
+            unset($empEntry['_alpha_date_map']);
+
+            $deptKey = $empEntry['department_id'] !== null
+                ? 'id_' . $empEntry['department_id']
+                : 'name_' . strtolower($empEntry['department']);
+
+            if (! isset($departments[$deptKey])) {
+                $departments[$deptKey] = [
+                    'department_id' => $empEntry['department_id'],
+                    'department' => $empEntry['department'],
+                    'alpha_count' => 0,
+                    'employee_count' => 0,
+                    'top_employee_name' => $empEntry['name'],
+                    'top_employee_alpha' => $empEntry['alpha_count'],
+                ];
+            }
+
+            $departments[$deptKey]['alpha_count'] += $empEntry['alpha_count'];
+            $departments[$deptKey]['employee_count']++;
+        }
+        unset($empEntry);
+
+        $topDepartments = array_values($departments);
+        usort($topDepartments, function (array $a, array $b) {
+            if ($b['alpha_count'] !== $a['alpha_count']) {
+                return $b['alpha_count'] <=> $a['alpha_count'];
+            }
+            if ($b['employee_count'] !== $a['employee_count']) {
+                return $b['employee_count'] <=> $a['employee_count'];
+            }
+
+            return strcasecmp($a['department'], $b['department']);
+        });
+
+        return [
+            'total_alpha' => $totalAlpha,
+            'affected_employees' => count($alphaEmployees),
+            'affected_departments' => count($topDepartments),
+            'top_employees' => array_slice($alphaEmployees, 0, 30),
+            'top_departments' => $topDepartments,
+        ];
     }
 
     /**
@@ -1976,7 +2115,8 @@ class AttendanceController extends Controller
         } else {
             // Mode Rentang Tanggal
             $attendances = Attendance::whereIn('employee_id', $employeeIds ?: [0])
-                ->whereBetween('date', [$dateFrom, $dateTo])
+                ->whereDate('date', '>=', $dateFrom)
+                ->whereDate('date', '<=', $dateTo)
                 ->with(['holiday', 'schedule'])
                 ->get();
 
@@ -2259,14 +2399,7 @@ class AttendanceController extends Controller
             'is_holiday_work' => (bool) $att->is_holiday_work,
             'holiday' => $att->relationLoaded('holiday') && $att->holiday ? $att->holiday->name : ($att->holiday ? $att->holiday->name : null),
             'row_type' => 'daily',
-            'employee' => [
-                'id' => $emp->id,
-                'name' => $emp->user?->name,
-                'nik_ktp' => $emp->nik_ktp,
-                'department' => $emp->department?->name,
-                'position' => $emp->position?->name,
-                'profile_picture' => $this->formatPhotoUrl($emp->user?->profile_picture),
-            ],
+            'employee' => $this->formatEmployeeSummary($emp),
         ];
     }
 
@@ -2308,14 +2441,7 @@ class AttendanceController extends Controller
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => $rowType,
-            'employee' => [
-                'id' => $emp->id,
-                'name' => $emp->user?->name,
-                'nik_ktp' => $emp->nik_ktp,
-                'department' => $emp->department?->name,
-                'position' => $emp->position?->name,
-                'profile_picture' => $this->formatPhotoUrl($emp->user?->profile_picture),
-            ],
+            'employee' => $this->formatEmployeeSummary($emp),
         ];
     }
 
@@ -2354,14 +2480,20 @@ class AttendanceController extends Controller
             'is_holiday_work' => false,
             'holiday' => null,
             'row_type' => 'daily',
-            'employee' => [
-                'id' => $emp->id,
-                'name' => $emp->user?->name,
-                'nik_ktp' => $emp->nik_ktp,
-                'department' => $emp->department?->name,
-                'position' => $emp->position?->name,
-                'profile_picture' => $this->formatPhotoUrl($emp->user?->profile_picture),
-            ],
+            'employee' => $this->formatEmployeeSummary($emp),
+        ];
+    }
+
+    private function formatEmployeeSummary(Employee $emp): array
+    {
+        return [
+            'id' => $emp->id,
+            'name' => $emp->user?->name,
+            'nik_ktp' => $emp->nik_ktp,
+            'department_id' => $emp->department_id,
+            'department' => $emp->department?->name,
+            'position' => $emp->position?->name,
+            'profile_picture' => $this->formatPhotoUrl($emp->user?->profile_picture),
         ];
     }
 

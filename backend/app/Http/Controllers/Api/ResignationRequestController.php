@@ -545,6 +545,74 @@ class ResignationRequestController extends Controller
     }
 
     /**
+     * Memperbarui tanggal pengajuan dan/atau tanggal efektif pengunduran diri oleh Admin / Super Admin
+     * (misalnya bila pegawai salah menginput tanggal saat mengajukan).
+     */
+    public function updateDates(Request $request, $id)
+    {
+        $admin = $request->user();
+        if (!$admin->isAdmin()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akses ditolak. Fitur ini khusus Admin atau Super Admin.',
+            ], 403);
+        }
+
+        $validated = $request->validate([
+            'effective_date' => 'required|date',
+            'request_date'   => 'nullable|date',
+        ]);
+
+        $resignation = ResignationRequest::with(['employee.user', 'employee.department'])->findOrFail($id);
+
+        $oldEffectiveFormatted = $resignation->effective_date
+            ? Carbon::parse($resignation->effective_date)->timezone('Asia/Jakarta')->format('d/m/Y')
+            : '-';
+
+        $effectiveDate = Carbon::parse($validated['effective_date'], 'Asia/Jakarta')->startOfDay();
+        $requestDate = !empty($validated['request_date'])
+            ? Carbon::parse($validated['request_date'], 'Asia/Jakarta')->startOfDay()
+            : ($resignation->request_date
+                ? Carbon::parse($resignation->request_date, 'Asia/Jakarta')->startOfDay()
+                : Carbon::today('Asia/Jakarta'));
+
+        $noticeDays = max(0, (int) $requestDate->diffInDays($effectiveDate, false));
+
+        $resignation->update([
+            'request_date'   => $requestDate->format('Y-m-d'),
+            'effective_date' => $effectiveDate->format('Y-m-d'),
+            'notice_days'    => $noticeDays,
+        ]);
+
+        // Sinkronkan status aktif/nonaktif akun bila pengajuan sudah berstatus approved
+        if ($resignation->status === 'approved' && $resignation->employee) {
+            if ($resignation->isDeactivationDue()) {
+                $resignation->deactivateEmployeeAccount();
+            } elseif ($resignation->employee->status === 'inactive') {
+                // Jika tanggal efektif digeser maju ke masa depan karena salah input sebelumnya,
+                // aktifkan kembali status pegawai hingga tanggal efektif baru tiba.
+                $resignation->employee->update(['status' => 'active']);
+            }
+        }
+
+        if ($resignation->employee && $resignation->employee->user) {
+            Notification::create([
+                'user_id' => $resignation->employee->user->id,
+                'title'   => 'Tanggal Pengunduran Diri Diperbarui',
+                'body'    => "Admin ({$admin->name}) memperbarui tanggal efektif pengunduran diri Anda dari {$oldEffectiveFormatted} menjadi {$effectiveDate->format('d/m/Y')} (Notice: {$noticeDays} hari).",
+                'type'    => 'resignation',
+                'data'    => ['resignation_id' => $resignation->id],
+            ]);
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Tanggal pengunduran diri berhasil diperbarui.',
+            'data'    => $resignation->fresh()->load(['employee.user', 'employee.department', 'reviewer', 'pjReviewer', 'recordedBy']),
+        ]);
+    }
+
+    /**
      * Menghapus pengajuan pengunduran diri oleh Admin / Super Admin.
      */
 

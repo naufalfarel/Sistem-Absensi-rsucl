@@ -207,6 +207,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/resignation-requests/{id}', [\App\Http\Controllers\Api\ResignationRequestController::class, 'destroy']);
         // Mencatat pengunduran diri karyawan secara langsung oleh admin / super_admin
         Route::post('/resignation-requests/admin-record', [\App\Http\Controllers\Api\ResignationRequestController::class, 'adminRecord']);
+        // Mengubah tanggal pengajuan / tanggal efektif pengunduran diri oleh admin / super_admin
+        Route::put('/resignation-requests/{id}/dates', [\App\Http\Controllers\Api\ResignationRequestController::class, 'updateDates'])->whereNumber('id');
         // Menonaktifkan akun pegawai setelah pengunduran diri disetujui
         Route::put('/resignation-requests/{id}/deactivate-account', [\App\Http\Controllers\Api\ResignationRequestController::class, 'deactivateEmployeeAccount']);
 

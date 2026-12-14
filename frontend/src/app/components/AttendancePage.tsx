@@ -101,6 +101,37 @@ function getGpsGeofenceState(
   return "uncertain";
 }
 
+const COARSE_BTS_ACCURACY_METERS = 500;
+
+function isIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return (
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function getActionGpsHint(
+  accuracy: number | undefined,
+  isLocationReady: boolean,
+  geofenceState: GpsGeofenceState,
+  outsideMessage: string,
+): string {
+  if (!isLocationReady) {
+    if (accuracy !== undefined && accuracy >= COARSE_BTS_ACCURACY_METERS) {
+      return isIosDevice()
+        ? `Lokasi iPhone masih perkiraan 4G (±${accuracy} m). Nyalakan Wi-Fi & aktifkan 'Lokasi Tepat' Safari lalu stabilkan ulang`
+        : `Lokasi masih perkiraan jaringan (±${accuracy} m). Aktifkan Wi-Fi & Lokasi Akurasi Tinggi lalu stabilkan ulang`;
+    }
+    return `GPS belum presisi (±${accuracy ?? "?"} m). Tekan tombol untuk menstabilkan`;
+  }
+  if (geofenceState === "uncertain") {
+    return "Posisi GPS masih menyentuh batas area. Tekan tombol untuk menstabilkan ulang";
+  }
+  return outsideMessage;
+}
+
 function getDeviceGpsTip(): { title: string; body: string } {
   if (typeof navigator === "undefined") {
     return {
@@ -109,13 +140,10 @@ function getDeviceGpsTip(): { title: string; body: string } {
     };
   }
   const ua = navigator.userAgent || "";
-  const isIos =
-    /iPhone|iPad|iPod/i.test(ua) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  if (isIos) {
+  if (isIosDevice()) {
     return {
       title: "Panduan Khusus iPhone / iOS",
-      body: "Buka Pengaturan → Privasi & Keamanan → Layanan Lokasi → Safari/Chrome, pastikan 'Lokasi Tepat' (Precise Location) AKTIF, nyalakan Wi-Fi, lalu ketuk Stabilkan GPS.",
+      body: "Buka Pengaturan → Privasi & Keamanan → Layanan Lokasi → Situs Web Safari, pastikan 'Lokasi Tepat' (Precise Location) AKTIF, nyalakan Wi-Fi (tidak perlu konek), lalu ketuk Stabilkan GPS.",
     };
   }
   if (/Android/i.test(ua)) {
@@ -782,19 +810,33 @@ function GPSCard({
           ? 2
           : 1;
   const deviceTip = getDeviceGpsTip();
+  const isIos = isIosDevice();
   const gpsValidationBypassed = isDinasLuar || isGpsDisabledByAdmin;
+  const hasCoords = Boolean(gpsActive && userLocation);
+  const isCoarseBtsLocation =
+    !gpsValidationBypassed &&
+    Boolean(hasCoords && userLocation && userLocation.accuracy >= COARSE_BTS_ACCURACY_METERS);
   const isBoundaryUncertain =
     !gpsValidationBypassed && geofenceState === "uncertain";
-  const gpsNeedsAttention =
-    !gpsValidationBypassed && (!isLocationReady || isBoundaryUncertain);
-  const gpsQualityOk = isLocationReady || gpsValidationBypassed;
+  const gpsNeedsAttention = gpsValidationBypassed
+    ? !hasCoords
+    : !isLocationReady || isBoundaryUncertain;
+  const gpsQualityOk = gpsValidationBypassed ? hasCoords : isLocationReady;
   const gpsStatusLabel = isStabilizing
     ? "Menstabilkan..."
-    : isLocationReady
-      ? "Presisi"
-      : gpsActive
-        ? "Kurang Akurat"
-        : "Mencari...";
+    : gpsValidationBypassed
+      ? hasCoords
+        ? "Aktif (Catat Lokasi)"
+        : gpsErrorMsg
+          ? "GPS Nonaktif"
+          : "Mencari GPS..."
+      : isLocationReady
+        ? "Presisi"
+        : isCoarseBtsLocation
+          ? "Sinyal BTS Kasar"
+          : gpsActive
+            ? "Kurang Akurat"
+            : "Mencari...";
 
   const mapCenter: [number, number] = userLocation
     ? [userLocation.lat, userLocation.lng]
@@ -817,15 +859,21 @@ function GPSCard({
     { label: "Status GPS", value: gpsStatusLabel },
     {
       label: "Status",
-      value: isDinasLuar
-        ? "Dinonaktifkan"
+      value: gpsValidationBypassed
+        ? !hasCoords
+          ? "Butuh GPS Aktif"
+          : isGpsDisabledByAdmin
+            ? "Bebas Radius (Catat)"
+            : "Dinas Luar (Catat)"
         : !isLocationReady
-          ? "Belum Presisi"
+          ? isCoarseBtsLocation
+            ? "Perkiraan BTS"
+            : "Belum Presisi"
           : isBoundaryUncertain
             ? "Posisi di Batas"
-          : inGeofence
-            ? "Dalam Area"
-            : "Luar Area",
+            : inGeofence
+              ? "Dalam Area"
+              : "Luar Area",
     },
   ];
 
@@ -998,7 +1046,7 @@ function GPSCard({
         <div className="grid grid-cols-2 gap-3">
           {gpsData.slice(3).map(({ label, value }) => {
             const isOk =
-              (label === "Status" && (inGeofence || isDinasLuar)) ||
+              (label === "Status" && inGeofence) ||
               (label === "Status GPS" && gpsQualityOk);
             return (
               <div
@@ -1035,23 +1083,27 @@ function GPSCard({
             <p
               className={`text-[11px] font-semibold ${inGeofence ? "text-green-800" : gpsNeedsAttention ? "text-amber-800" : "text-red-800"}`}
             >
-              {isGpsDisabledByAdmin
-                ? "Validasi GPS Nonaktif oleh Admin (Bisa Absen)"
-                : isDinasLuar
-                  ? "Validasi GPS Dinonaktifkan"
-                  : isStabilizing
-                    ? "Menstabilkan GPS, mohon tunggu..."
-                    : !isLocationReady
-                      ? userLocation
-                        ? `GPS belum presisi (±${userLocation.accuracy} m). Tekan Stabilkan GPS`
-                        : "Menunggu lokasi GPS..."
+              {isStabilizing
+                ? "Menstabilkan GPS, mohon tunggu..."
+                : gpsValidationBypassed
+                  ? !hasCoords
+                    ? "Lokasi GPS wajib aktif untuk mencatat posisi presensi"
+                    : isGpsDisabledByAdmin
+                      ? `Validasi radius bebas · GPS aktif (~${Math.round(distance ?? 0)} m)`
+                      : `Mode Dinas Luar · GPS aktif (~${Math.round(distance ?? 0)} m)`
+                  : !isLocationReady
+                    ? userLocation
+                      ? isCoarseBtsLocation
+                        ? `Titik peta masih perkiraan menara 4G (±${userLocation.accuracy} m), bukan GPS asli`
+                        : `GPS belum presisi (±${userLocation.accuracy} m). Tekan Stabilkan GPS`
+                      : "Menunggu lokasi GPS..."
                     : isBoundaryUncertain
                       ? "Akurasi GPS di batas area RSUCL, tekan tombol Stabilkan GPS"
-                  : inGeofence
-                    ? `Di dalam area RS (~${Math.round(distance ?? 0)} meter)`
-                    : distance !== null
-                      ? `Di luar area RS (~${Math.round(distance)} meter)`
-                      : "Menunggu lokasi GPS..."}
+                      : inGeofence
+                        ? `Di dalam area RS (~${Math.round(distance ?? 0)} meter)`
+                        : distance !== null
+                          ? `Di luar area RS (~${Math.round(distance)} meter)`
+                          : "Menunggu lokasi GPS..."}
             </p>
             <p
               className={`text-[10px] ${inGeofence ? "text-green-600" : gpsNeedsAttention ? "text-amber-700" : "text-red-600"} truncate`}
@@ -1066,9 +1118,41 @@ function GPSCard({
           />
         </div>
 
-        {/* Panduan kontekstual iPhone / Android bila GPS belum presisi atau di luar area */}
-        {!gpsValidationBypassed &&
-          (!isLocationReady || !inGeofence || Boolean(gpsErrorMsg)) && (
+        {/* Peringatan cepat khusus perkiraan jaringan/BTS (misal ±1414 m di iPhone) atau panduan perangkat */}
+        {isCoarseBtsLocation ? (
+          <div className="mt-2.5 px-3.5 py-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 space-y-1.5">
+            <div className="flex items-start gap-2">
+              <AlertCircle size={15} className="text-amber-600 flex-shrink-0 mt-0.5" />
+              <div className="text-[11px] leading-relaxed">
+                <p className="font-bold text-amber-900">
+                  {isIos
+                    ? `iPhone mengirim lokasi perkiraan menara 4G (±${userLocation?.accuracy} m)`
+                    : `Perangkat mengirim lokasi perkiraan jaringan (±${userLocation?.accuracy} m)`}
+                </p>
+                {isIos ? (
+                  <ol className="list-decimal pl-4 mt-1 space-y-0.5 text-amber-900">
+                    <li>
+                      <strong>Nyalakan Wi-Fi</strong> di iPhone (cukup ON, tidak perlu tersambung).
+                    </li>
+                    <li>
+                      Buka <strong>Pengaturan → Privasi & Keamanan → Layanan Lokasi → Situs Web Safari</strong>, pastikan <strong>Lokasi Tepat (Precise Location)</strong> AKTIF.
+                    </li>
+                    <li>
+                      Kembali ke halaman ini lalu ketuk <strong>Stabilkan GPS</strong>.
+                    </li>
+                  </ol>
+                ) : (
+                  <p className="mt-0.5 text-amber-900">
+                    Nyalakan Wi-Fi & mode Lokasi Akurasi Tinggi pada HP, atau mendekat ke jendela lalu ketuk <strong>Stabilkan GPS</strong>.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          (!hasCoords ||
+            (!gpsValidationBypassed &&
+              (!isLocationReady || !inGeofence || Boolean(gpsErrorMsg)))) && (
             <div className="mt-2.5 flex items-start gap-2 px-3 py-2.5 rounded-xl bg-blue-50/80 border border-blue-100 text-blue-900">
               <Info size={14} className="text-blue-600 flex-shrink-0 mt-0.5" />
               <div className="text-[10.5px] leading-relaxed">
@@ -1076,7 +1160,8 @@ function GPSCard({
                 <p className="text-blue-700 mt-0.5">{deviceTip.body}</p>
               </div>
             </div>
-          )}
+          )
+        )}
       </div>
     </div>
   );
@@ -1495,7 +1580,9 @@ export function AttendancePage() {
 
   const isGpsDisabledByAdmin = shiftSettings.enable_gps_validation === false;
   const isDinasLuar =
-    todayShift?.shift_type === "dinas_luar" || isExemptFromGps || isGpsDisabledByAdmin;
+    todayShift?.shift_type === "dinas_luar" || isExemptFromGps;
+  const isGeofenceBypassed = isDinasLuar || isGpsDisabledByAdmin;
+  const hasActiveGpsCoords = Boolean(gpsActive && userLocation);
 
   const geofenceState = isLocationReady
     ? getGpsGeofenceState(
@@ -1505,7 +1592,9 @@ export function AttendancePage() {
         shiftSettings.gps_geofence_mode,
       )
     : "unavailable";
-  const inGeofence = isDinasLuar || geofenceState === "inside";
+  const inGeofence = isGeofenceBypassed
+    ? hasActiveGpsCoords
+    : geofenceState === "inside";
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
@@ -1609,6 +1698,58 @@ export function AttendancePage() {
     return "Absensi Belum Tersedia";
   };
 
+  const resolveLocationForAttendance = async () => {
+    if (isGeofenceBypassed) {
+      const recentAnyLocation =
+        gpsActive &&
+        userLocation &&
+        Date.now() - userLocation.timestamp <= 60_000
+          ? userLocation
+          : null;
+      return (
+        recentAnyLocation ??
+        (await acquireFreshPosition({
+          enforceAccuracyLimit: false,
+          maxAgeMs: 60_000,
+        }))
+      );
+    }
+
+    const recentReadyLocation =
+      userLocation &&
+      isLocationReady &&
+      Date.now() - userLocation.timestamp <= liveMaxLocationAgeMs - 1_000
+        ? userLocation
+        : null;
+    const freshLocation =
+      recentReadyLocation ?? (await acquireFreshPosition());
+    const freshDistance = getDistance(
+      freshLocation.lat,
+      freshLocation.lng,
+      HOSP_LAT,
+      HOSP_LNG,
+    );
+    const freshGeofenceState = getGpsGeofenceState(
+      freshDistance,
+      freshLocation.accuracy,
+      HOSP_RADIUS,
+      shiftSettings.gps_geofence_mode,
+    );
+
+    if (freshGeofenceState === "outside") {
+      throw new Error(
+        `Lokasi terbaru berada sekitar ${Math.round(freshDistance)} meter dari titik RSUCL (akurasi ±${freshLocation.accuracy} m). Pastikan Anda berada di area rumah sakit.`,
+      );
+    }
+    if (freshGeofenceState === "uncertain") {
+      throw new Error(
+        `Posisi GPS masih memotong batas area RSUCL (jarak ${Math.round(freshDistance)} m, akurasi ±${freshLocation.accuracy} m). Stabilkan GPS kembali agar berada di dalam area.`,
+      );
+    }
+
+    return freshLocation;
+  };
+
   const handleAction = async () => {
     if (checkingLocation || submitting) return;
     setErrorMsg(null);
@@ -1621,56 +1762,16 @@ export function AttendancePage() {
       return;
     }
 
-    // Dinas luar / validasi GPS yang dinonaktifkan admin tidak dipaksa menunggu fix.
-    if (isDinasLuar) {
-      setShowModal(true);
-      return;
-    }
-
     setCheckingLocation(true);
     try {
-      // Gunakan fix yang baru saja selesai distabilkan agar iPhone/HP lambat
-      // tidak perlu menyalakan sesi GPS 20 detik kedua secara berurutan.
-      // Gunakan sampai mendekati batas 15 detik, dengan cadangan 1 detik.
-      const recentReadyLocation =
-        userLocation &&
-        isLocationReady &&
-        Date.now() - userLocation.timestamp <= liveMaxLocationAgeMs - 1_000
-          ? userLocation
-          : null;
-      const freshLocation =
-        recentReadyLocation ?? (await acquireFreshPosition());
-      const freshDistance = getDistance(
-        freshLocation.lat,
-        freshLocation.lng,
-        HOSP_LAT,
-        HOSP_LNG,
-      );
-      const freshGeofenceState = getGpsGeofenceState(
-        freshDistance,
-        freshLocation.accuracy,
-        HOSP_RADIUS,
-        shiftSettings.gps_geofence_mode,
-      );
-
-      if (freshGeofenceState === "outside") {
-        setErrorMsg(
-          `Lokasi terbaru berada sekitar ${Math.round(freshDistance)} meter dari titik RSUCL (akurasi ±${freshLocation.accuracy} m). Pastikan Anda berada di area rumah sakit.`,
-        );
-        return;
-      }
-      if (freshGeofenceState === "uncertain") {
-        setErrorMsg(
-          `Posisi GPS masih memotong batas area RSUCL (jarak ${Math.round(freshDistance)} m, akurasi ±${freshLocation.accuracy} m). Stabilkan GPS kembali agar seluruh rentang akurasi berada di dalam area.`,
-        );
-        return;
-      }
-
+      await resolveLocationForAttendance();
       setShowModal(true);
     } catch (err: any) {
       setErrorMsg(
         err?.message ||
-          "GPS belum cukup presisi. Aktifkan Lokasi Presisi, tunggu di dekat jendela atau area terbuka, lalu coba kembali.",
+          (isGeofenceBypassed
+            ? "Lokasi GPS wajib diaktifkan pada perangkat Anda untuk mencatat posisi presensi."
+            : "GPS belum cukup presisi. Aktifkan Lokasi Presisi, tunggu di dekat jendela atau area terbuka, lalu coba kembali."),
       );
     } finally {
       setCheckingLocation(false);
@@ -1681,48 +1782,13 @@ export function AttendancePage() {
     if (submitting) return;
     setSubmitting(true);
     try {
-      // Ambil ulang tepat sebelum API dipanggil karena pengguna dapat cukup lama
-      // berada di dialog/foto. Jangan pernah mengganti lokasi kosong dengan titik RS.
-      let attendanceLocation =
-        isDinasLuar && isLocationReady ? userLocation : null;
+      // Ambil ulang tepat sebelum API dipanggil agar koordinat selalu ter-catat di peta riwayat.
+      const attendanceLocation = await resolveLocationForAttendance();
 
-      if (!isDinasLuar) {
-        const recentReadyLocation =
-          userLocation &&
-          isLocationReady &&
-          Date.now() - userLocation.timestamp <= liveMaxLocationAgeMs - 1_000
-            ? userLocation
-            : null;
-        attendanceLocation =
-          recentReadyLocation ?? (await acquireFreshPosition());
-        const submitDistance = getDistance(
-          attendanceLocation.lat,
-          attendanceLocation.lng,
-          HOSP_LAT,
-          HOSP_LNG,
-        );
-        const submitGeofenceState = getGpsGeofenceState(
-          submitDistance,
-          attendanceLocation.accuracy,
-          HOSP_RADIUS,
-          shiftSettings.gps_geofence_mode,
-        );
-        if (submitGeofenceState === "outside") {
-          throw new Error(
-            `Lokasi terbaru berada sekitar ${Math.round(submitDistance)} meter dari titik RSUCL (akurasi ±${attendanceLocation.accuracy} m). Absensi belum dapat dikirim.`,
-          );
-        }
-        if (submitGeofenceState === "uncertain") {
-          throw new Error(
-            `Posisi GPS masih berada di batas area (jarak ${Math.round(submitDistance)} m, akurasi ±${attendanceLocation.accuracy} m). Stabilkan GPS kembali sebelum mengirim absensi.`,
-          );
-        }
-      }
-
-      const latVal = attendanceLocation?.lat;
-      const lngVal = attendanceLocation?.lng;
-      const accVal = attendanceLocation?.accuracy;
-      const locationTimestamp = attendanceLocation?.timestamp;
+      const latVal = attendanceLocation.lat;
+      const lngVal = attendanceLocation.lng;
+      const accVal = attendanceLocation.accuracy;
+      const locationTimestamp = attendanceLocation.timestamp;
 
       const earlyReasonStr =
         typeof earlyReason === "string" && earlyReason.trim()
@@ -2333,12 +2399,15 @@ export function AttendancePage() {
                   {!faceVerified
                     ? "Selesaikan verifikasi wajah terlebih dahulu"
                     : checkingLocation || isStabilizing
-                      ? "Menstabilkan GPS presisi, mohon tunggu hingga proses selesai"
-                      : !isLocationReady
-                        ? `GPS belum presisi (±${userLocation?.accuracy ?? "?"} m). Tekan tombol untuk menstabilkan`
-                        : geofenceState === "uncertain"
-                          ? "Posisi GPS masih menyentuh batas area. Tekan tombol untuk menstabilkan ulang"
-                        : "Anda harus berada di dalam area geofence RSUCL"}
+                      ? "Membaca koordinat GPS perangkat, mohon tunggu..."
+                      : isGeofenceBypassed
+                        ? "Lokasi GPS wajib diaktifkan untuk mencatat posisi presensi Anda"
+                        : getActionGpsHint(
+                            userLocation?.accuracy,
+                            isLocationReady,
+                            geofenceState,
+                            "Anda harus berada di dalam area geofence RSUCL",
+                          )}
                 </p>
               </div>
             )}
@@ -2353,19 +2422,21 @@ export function AttendancePage() {
                   : "bg-gray-100 text-gray-300 cursor-not-allowed border-2 border-dashed border-gray-200"
               }`}
             >
-              {checkingLocation || (isStabilizing && faceVerified && !isDinasLuar) ? (
+              {checkingLocation || (isStabilizing && faceVerified) ? (
                 <RotateCw size={20} className="animate-spin" />
               ) : faceVerified && inGeofence ? (
                 <CheckCircle2 size={20} />
               ) : (
                 <Lock size={18} />
               )}
-              {checkingLocation || (isStabilizing && faceVerified && !isDinasLuar)
-                ? "MENSTABILKAN GPS..."
+              {checkingLocation || (isStabilizing && faceVerified)
+                ? "MEMBACA LOKASI GPS..."
                 : faceVerified && inGeofence
                 ? "CHECK IN"
                 : faceVerified
-                  ? "STABILKAN GPS & CHECK IN"
+                  ? isGeofenceBypassed
+                    ? "AKTIFKAN GPS & CHECK IN"
+                    : "STABILKAN GPS & CHECK IN"
                   : "VERIFIKASI WAJAH DIPERLUKAN"}
             </button>
           </div>
@@ -2378,12 +2449,15 @@ export function AttendancePage() {
                   {!faceVerified
                     ? "Ambil foto selfie di atas terlebih dahulu untuk check-out"
                     : checkingLocation || isStabilizing
-                      ? "Menstabilkan GPS presisi, mohon tunggu hingga proses selesai"
-                      : !isLocationReady
-                        ? `GPS belum presisi (±${userLocation?.accuracy ?? "?"} m). Tekan tombol untuk menstabilkan`
-                        : geofenceState === "uncertain"
-                          ? "Posisi GPS masih menyentuh batas area. Tekan tombol untuk menstabilkan ulang"
-                        : "Lokasi berada di luar area RSUCL. Tekan tombol untuk menstabilkan ulang"}
+                      ? "Membaca koordinat GPS perangkat, mohon tunggu..."
+                      : isGeofenceBypassed
+                        ? "Lokasi GPS wajib diaktifkan untuk mencatat posisi check-out Anda"
+                        : getActionGpsHint(
+                            userLocation?.accuracy,
+                            isLocationReady,
+                            geofenceState,
+                            "Lokasi berada di luar area RSUCL. Tekan tombol untuk menstabilkan ulang",
+                          )}
                 </p>
               </div>
             )}
@@ -2396,7 +2470,7 @@ export function AttendancePage() {
                   : "bg-amber-500 hover:bg-amber-600 text-white shadow-lg shadow-amber-200/60"
               }`}
             >
-              {checkingLocation || (isStabilizing && faceVerified && !isDinasLuar) ? (
+              {checkingLocation || (isStabilizing && faceVerified) ? (
                 <RotateCw size={20} className="animate-spin" />
               ) : faceVerified && inGeofence ? (
                 <Clock size={20} />
@@ -2405,13 +2479,15 @@ export function AttendancePage() {
               ) : (
                 <MapPin size={20} />
               )}
-              {checkingLocation || (isStabilizing && faceVerified && !isDinasLuar)
-                ? "MENSTABILKAN GPS..."
+              {checkingLocation || (isStabilizing && faceVerified)
+                ? "MEMBACA LOKASI GPS..."
                 : faceVerified && inGeofence
                 ? "CHECK OUT"
                 : !faceVerified
                   ? "AMBIL FOTO UNTUK CHECK OUT"
-                  : "STABILKAN GPS & CHECK OUT"}
+                  : isGeofenceBypassed
+                    ? "AKTIFKAN GPS & CHECK OUT"
+                    : "STABILKAN GPS & CHECK OUT"}
             </button>
           </div>
         ) : (
@@ -2454,7 +2530,12 @@ export function AttendancePage() {
         hospRadius={HOSP_RADIUS}
         isDinasLuar={isDinasLuar}
         isGpsDisabledByAdmin={isGpsDisabledByAdmin}
-        onRefreshLocation={refreshLocation}
+        onRefreshLocation={() => {
+          void acquireFreshPosition({
+            enforceAccuracyLimit: !isGeofenceBypassed,
+            maxAgeMs: isGeofenceBypassed ? 60_000 : undefined,
+          }).catch(() => undefined);
+        }}
       />
 
       {/* Rekap if checked in */}
@@ -2557,24 +2638,32 @@ export function AttendancePage() {
             label: "GPS",
             st: isStabilizing
               ? "Stabilisasi"
-              : isLocationReady
-                ? "Presisi"
-                : gpsActive
-                  ? "Kurang Akurat"
-                  : "Nonaktif",
-            ok: isLocationReady || isDinasLuar,
+              : isGeofenceBypassed
+                ? hasActiveGpsCoords
+                  ? "Aktif"
+                  : "Nonaktif"
+                : isLocationReady
+                  ? "Presisi"
+                  : gpsActive
+                    ? "Kurang Akurat"
+                    : "Nonaktif",
+            ok: isGeofenceBypassed ? hasActiveGpsCoords : isLocationReady,
           },
           {
             icon: Target,
             label: "Geofence",
-            st: isDinasLuar
-              ? "Dinonaktifkan"
+            st: isGeofenceBypassed
+              ? hasActiveGpsCoords
+                ? isGpsDisabledByAdmin
+                  ? "Bebas Radius"
+                  : "Dinas Luar"
+                : "Butuh GPS"
               : inGeofence
                 ? "Terverifikasi"
                 : !isLocationReady
                   ? "Menunggu GPS"
                   : "Di Luar Area",
-            ok: isDinasLuar ? true : inGeofence,
+            ok: inGeofence,
           },
         ].map(({ icon: Icon, label, st, ok }, i) => (
           <div

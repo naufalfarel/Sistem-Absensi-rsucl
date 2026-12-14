@@ -669,4 +669,175 @@ class ReportExportsTest extends TestCase
             ->assertJsonPath('data.schedule_summary.libur_atau_tanpa_jadwal', 1)
             ->assertJsonPath('data.schedule_summary.schedule_count', 2);
     }
+
+    public function test_status_summary_returns_alpha_leaderboard_scoped_by_account_department_and_pj(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-11 10:00:00', 'Asia/Jakarta'));
+
+        $admin = User::factory()->create(['role' => 'admin']);
+        $deptIgd = Department::create(['name' => 'IGD Alpha']);
+        $deptFarmasi = Department::create(['name' => 'Farmasi Alpha']);
+
+        $pjFarmasi = User::factory()->create([
+            'role' => 'pj_bagian',
+            'pj_bagian_department_id' => $deptFarmasi->id,
+        ]);
+        $pjFarmasi->pjDepartments()->attach($deptFarmasi->id);
+
+        $shiftPagi = Schedule::create([
+            'name' => 'Pagi Alpha Test',
+            'start_time' => '08:00:00',
+            'end_time' => '14:00:00',
+        ]);
+
+        $empA = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Andi Pratama', 'role' => 'employee'])->id,
+            'department_id' => $deptIgd->id,
+            'nik_ktp' => '1171000000000001',
+            'status' => 'active',
+        ]);
+        $empB = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Budi Santoso', 'role' => 'employee'])->id,
+            'department_id' => $deptFarmasi->id,
+            'nik_ktp' => '1171000000000002',
+            'status' => 'active',
+        ]);
+        $empC = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Citra Lestari', 'role' => 'employee'])->id,
+            'department_id' => $deptIgd->id,
+            'nik_ktp' => '1171000000000003',
+            'status' => 'active',
+        ]);
+        $empD = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Dina Marlina', 'role' => 'employee'])->id,
+            'department_id' => $deptFarmasi->id,
+            'nik_ktp' => '1171000000000004',
+            'status' => 'active',
+        ]);
+
+        // Andi (IGD): 3 alpha + 2 hadir + 1 telat
+        foreach (['2026-12-01', '2026-12-03', '2026-12-10'] as $d) {
+            Attendance::create([
+                'employee_id' => $empA->id,
+                'schedule_id' => $shiftPagi->id,
+                'date' => $d,
+                'status' => 'alpha',
+            ]);
+        }
+        foreach (['2026-12-04', '2026-12-05'] as $d) {
+            Attendance::create([
+                'employee_id' => $empA->id,
+                'schedule_id' => $shiftPagi->id,
+                'date' => $d,
+                'check_in' => '07:55:00',
+                'check_out' => '14:05:00',
+                'status' => 'hadir',
+            ]);
+        }
+        Attendance::create([
+            'employee_id' => $empA->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-12-06',
+            'check_in' => '08:40:00',
+            'check_out' => '14:05:00',
+            'status' => 'telat',
+        ]);
+
+        // Budi (Farmasi): 2 alpha + 1 cuti
+        foreach (['2026-12-02', '2026-12-10'] as $d) {
+            Attendance::create([
+                'employee_id' => $empB->id,
+                'schedule_id' => $shiftPagi->id,
+                'date' => $d,
+                'status' => 'alpha',
+            ]);
+        }
+        LeaveRequest::create([
+            'employee_id' => $empB->id,
+            'type' => 'cuti',
+            'start_date' => '2026-12-07',
+            'end_date' => '2026-12-07',
+            'reason' => 'Keperluan keluarga',
+            'status' => 'approved',
+        ]);
+
+        // Citra (IGD): 1 alpha
+        Attendance::create([
+            'employee_id' => $empC->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-12-08',
+            'status' => 'alpha',
+        ]);
+
+        // Dina (Farmasi): 0 alpha (hadir penuh)
+        Attendance::create([
+            'employee_id' => $empD->id,
+            'schedule_id' => $shiftPagi->id,
+            'date' => '2026-12-09',
+            'check_in' => '07:50:00',
+            'check_out' => '14:02:00',
+            'status' => 'hadir',
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        // 1. Mode rentang (bulanan) -> peringkat lengkap semua unit
+        $rangeRes = $this->getJson('/api/attendance/status-summary?date_from=2026-12-01&date_to=2026-12-10');
+        $rangeRes->assertOk()
+            ->assertJsonPath('data.alpha', 6)
+            ->assertJsonPath('data.alpha_summary.total_alpha', 6)
+            ->assertJsonPath('data.alpha_summary.affected_employees', 3)
+            ->assertJsonPath('data.alpha_summary.affected_departments', 2);
+
+        $topEmployees = $rangeRes->json('data.alpha_summary.top_employees');
+        $this->assertCount(3, $topEmployees);
+        $this->assertSame($empA->id, $topEmployees[0]['employee_id']);
+        $this->assertSame(3, $topEmployees[0]['alpha_count']);
+        $this->assertSame(2, $topEmployees[0]['hadir_count']);
+        $this->assertSame(1, $topEmployees[0]['terlambat_count']);
+        $this->assertSame($deptIgd->id, $topEmployees[0]['department_id']);
+        $this->assertSame(['2026-12-10', '2026-12-03', '2026-12-01'], $topEmployees[0]['alpha_dates']);
+
+        $this->assertSame($empB->id, $topEmployees[1]['employee_id']);
+        $this->assertSame(2, $topEmployees[1]['alpha_count']);
+        $this->assertSame(1, $topEmployees[1]['cuti_count']);
+
+        $this->assertSame($empC->id, $topEmployees[2]['employee_id']);
+        $this->assertSame(1, $topEmployees[2]['alpha_count']);
+
+        $topDepts = $rangeRes->json('data.alpha_summary.top_departments');
+        $this->assertCount(2, $topDepts);
+        $this->assertSame($deptIgd->id, $topDepts[0]['department_id']);
+        $this->assertSame(4, $topDepts[0]['alpha_count']);
+        $this->assertSame(2, $topDepts[0]['employee_count']);
+        $this->assertSame('Andi Pratama', $topDepts[0]['top_employee_name']);
+        $this->assertSame(3, $topDepts[0]['top_employee_alpha']);
+
+        $this->assertSame($deptFarmasi->id, $topDepts[1]['department_id']);
+        $this->assertSame(2, $topDepts[1]['alpha_count']);
+        $this->assertSame(1, $topDepts[1]['employee_count']);
+
+        // 2. Filter per akun tertentu (search by NIK/name) -> hanya tampil akun terkait
+        $searchRes = $this->getJson('/api/attendance/status-summary?date_from=2026-12-01&date_to=2026-12-10&search=Budi');
+        $searchRes->assertOk()
+            ->assertJsonPath('data.alpha_summary.total_alpha', 2)
+            ->assertJsonPath('data.alpha_summary.affected_employees', 1)
+            ->assertJsonPath('data.alpha_summary.top_employees.0.employee_id', $empB->id);
+
+        // 3. Mode harian pada 2026-12-10 -> Andi dan Budi masing-masing 1 alpha
+        $dailyRes = $this->getJson('/api/attendance/status-summary?date=2026-12-10');
+        $dailyRes->assertOk()
+            ->assertJsonPath('data.alpha_summary.total_alpha', 2)
+            ->assertJsonPath('data.alpha_summary.affected_employees', 2);
+
+        // 4. Role PJ Bagian -> hanya melihat unit bagian yang diawasinya (Farmasi)
+        Sanctum::actingAs($pjFarmasi);
+        $pjRes = $this->getJson('/api/attendance/status-summary?date_from=2026-12-01&date_to=2026-12-10');
+        $pjRes->assertOk()
+            ->assertJsonPath('data.alpha_summary.total_alpha', 2)
+            ->assertJsonPath('data.alpha_summary.affected_employees', 1)
+            ->assertJsonPath('data.alpha_summary.affected_departments', 1)
+            ->assertJsonPath('data.alpha_summary.top_employees.0.employee_id', $empB->id)
+            ->assertJsonPath('data.alpha_summary.top_departments.0.department_id', $deptFarmasi->id);
+    }
 }

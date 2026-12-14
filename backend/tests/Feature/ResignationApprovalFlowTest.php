@@ -394,4 +394,83 @@ class ResignationApprovalFlowTest extends TestCase
             'status' => 'active',
         ]);
     }
+
+    public function test_admin_and_super_admin_can_edit_resignation_dates_and_non_admins_are_forbidden(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-13 10:00:00', 'Asia/Jakarta'));
+
+        $unit = Department::create(['name' => 'Radiologi']);
+        $admin = User::factory()->create(['name' => 'Admin HRD', 'role' => 'admin']);
+        $superAdmin = User::factory()->create(['name' => 'Direktur Super', 'role' => 'super_admin']);
+        $pjUser = User::factory()->create(['role' => 'pj_bagian', 'pj_bagian_department_id' => $unit->id]);
+        $pjUser->pjDepartments()->attach($unit->id);
+
+        $staffUser = User::factory()->create(['name' => 'Pegawai Salah Input', 'role' => 'employee']);
+        $staffEmp = Employee::create([
+            'user_id' => $staffUser->id,
+            'department_id' => $unit->id,
+            'nik_ktp' => '1171010101010201',
+            'status' => 'active',
+        ]);
+
+        $resignation = ResignationRequest::create([
+            'employee_id' => $staffEmp->id,
+            'request_date' => '2026-12-10',
+            'effective_date' => '2027-02-15',
+            'notice_days' => 67,
+            'reason' => 'Ingin mengedit tanggal karena salah ketik bulan efektif.',
+            'status' => 'pending',
+            'pj_status' => 'pending',
+        ]);
+
+        // Employee & PJ Bagian dilarang mengubah tanggal pengunduran diri
+        Sanctum::actingAs($staffUser);
+        $this->putJson("/api/resignation-requests/{$resignation->id}/dates", [
+            'effective_date' => '2027-01-20',
+        ])->assertForbidden();
+
+        Sanctum::actingAs($pjUser);
+        $this->putJson("/api/resignation-requests/{$resignation->id}/dates", [
+            'effective_date' => '2027-01-20',
+        ])->assertForbidden();
+
+        // Admin dapat mengubah tanggal efektif walau < 30 hari pada pengajuan pending
+        Sanctum::actingAs($admin);
+        $adminEdit = $this->putJson("/api/resignation-requests/{$resignation->id}/dates", [
+            'request_date' => '2026-12-12',
+            'effective_date' => '2026-12-25',
+        ]);
+        $adminEdit->assertOk()
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.notice_days', 13);
+
+        $this->assertSame('2026-12-12', $resignation->fresh()->request_date->toDateString());
+        $this->assertSame('2026-12-25', $resignation->fresh()->effective_date->toDateString());
+        $this->assertDatabaseHas('notifications', [
+            'user_id' => $staffUser->id,
+            'type' => 'resignation',
+            'title' => 'Tanggal Pengunduran Diri Diperbarui',
+        ]);
+
+        // Setujui pengajuan (efektif masih di masa depan 25 Des -> akun masih aktif)
+        $this->putJson("/api/resignation-requests/{$resignation->id}/review", [
+            'status' => 'approved',
+        ])->assertOk();
+        $this->assertDatabaseHas('employees', ['id' => $staffEmp->id, 'status' => 'active']);
+
+        // Super Admin memundurkan tanggal efektif ke hari ini (13 Des 2026) -> otomatis menonaktifkan akun
+        Sanctum::actingAs($superAdmin);
+        $this->putJson("/api/resignation-requests/{$resignation->id}/dates", [
+            'effective_date' => '2026-12-13',
+        ])->assertOk()->assertJsonPath('data.notice_days', 1);
+
+        $this->assertDatabaseHas('employees', ['id' => $staffEmp->id, 'status' => 'inactive']);
+
+        // Super Admin mengoreksi kembali tanggal efektif ke masa depan (15 Jan 2027) -> akun aktif lagi hingga jatuh tempo
+        $this->putJson("/api/resignation-requests/{$resignation->id}/dates", [
+            'effective_date' => '2027-01-15',
+        ])->assertOk()->assertJsonPath('data.notice_days', 34);
+
+        $this->assertDatabaseHas('employees', ['id' => $staffEmp->id, 'status' => 'active']);
+    }
 }

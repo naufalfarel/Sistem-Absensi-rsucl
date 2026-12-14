@@ -167,65 +167,105 @@ class AttendanceGpsValidationTest extends TestCase
         $this->assertNull($attendance->fresh()->check_out);
     }
 
-    public function test_check_in_bypasses_gps_fields_when_global_validation_is_disabled(): void
+    public function test_check_in_requires_active_gps_coordinates_even_when_radius_validation_is_disabled(): void
     {
         Setting::set('enable_gps_validation', '0');
 
+        // Tanpa koordinat (GPS HP mati) -> tetap ditolak meski validasi radius dimatikan
+        $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'location_note' => 'Lobi RSUCL',
+            'photo' => UploadedFile::fake()->image('checkin.jpg'),
+        ])->assertStatus(422)->assertJsonValidationErrors(['latitude', 'longitude']);
+
+        // Koordinat nol (0,0) palsu -> tetap ditolak
+        $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'latitude' => 0,
+            'longitude' => 0,
+            'location_note' => 'Lobi RSUCL',
+            'photo' => UploadedFile::fake()->image('checkin.jpg'),
+        ])->assertStatus(422)->assertJson([
+            'success' => false,
+            'code' => 'GPS_COORDINATES_INVALID',
+        ]);
+
+        // GPS aktif meski jarak jauh & akurasi lebar (350m) -> diterima dan lokasi tercatat di peta
         $response = $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'latitude' => 5.6100,
+            'longitude' => 95.4000,
+            'accuracy' => 350,
             'location_note' => 'Lobi RSUCL',
             'photo' => UploadedFile::fake()->image('checkin.jpg'),
         ]);
 
         $response->assertOk()->assertJson(['success' => true]);
-        $this->assertDatabaseHas('attendance', [
-            'employee_id' => $this->employee->id,
-            'is_within_geofence' => true,
-        ]);
+        $saved = Attendance::where('employee_id', $this->employee->id)->first();
+        $this->assertNotNull($saved);
+        $this->assertTrue((bool) $saved->is_within_geofence);
+        $this->assertEqualsWithDelta(5.6100, (float) $saved->checkin_latitude, 0.0001);
+        $this->assertEqualsWithDelta(95.4000, (float) $saved->checkin_longitude, 0.0001);
+        $this->assertGreaterThan(1000, (int) $saved->checkin_distance_meters);
     }
 
-    public function test_dinas_luar_shift_is_exempt_from_gps_quality_validation(): void
+    public function test_dinas_luar_shift_requires_gps_to_record_location_but_bypasses_radius_and_strict_accuracy(): void
     {
         $this->schedule->update(['shift_type' => 'dinas_luar']);
 
+        $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'location_note' => 'Lokasi dinas luar',
+            'photo' => UploadedFile::fake()->image('checkin.jpg'),
+        ])->assertStatus(422)->assertJsonValidationErrors(['latitude', 'longitude']);
+
         $response = $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'latitude' => 5.6100,
+            'longitude' => 95.4000,
+            'accuracy' => 350,
             'location_note' => 'Lokasi dinas luar',
             'photo' => UploadedFile::fake()->image('checkin.jpg'),
         ]);
 
         $response->assertOk()->assertJson(['success' => true]);
-        $this->assertDatabaseHas('attendance', [
-            'employee_id' => $this->employee->id,
-            'is_within_geofence' => true,
-        ]);
+        $saved = Attendance::where('employee_id', $this->employee->id)->first();
+        $this->assertNotNull($saved);
+        $this->assertTrue((bool) $saved->is_within_geofence);
+        $this->assertEqualsWithDelta(5.6100, (float) $saved->checkin_latitude, 0.0001);
+        $this->assertEqualsWithDelta(95.4000, (float) $saved->checkin_longitude, 0.0001);
     }
 
-    public function test_approved_assignment_letter_is_exempt_from_gps_quality_validation(): void
+    public function test_approved_assignment_letter_requires_gps_to_record_location_but_bypasses_radius(): void
     {
         AssignmentLetter::create([
             'employee_id' => $this->employee->id,
             'title' => 'Tugas luar GPS test',
             'issuing_institution' => 'RSUCL',
-            'purpose' => 'Pengujian pengecualian lokasi',
+            'purpose' => 'Pengujian pengecualian radius lokasi',
             'start_date' => '2026-09-29',
             'end_date' => '2026-09-29',
             'document_url' => '/storage/test-surat-tugas.pdf',
             'status' => 'approved',
         ]);
 
+        $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'location_note' => 'Lokasi surat tugas',
+            'photo' => UploadedFile::fake()->image('checkin.jpg'),
+        ])->assertStatus(422)->assertJsonValidationErrors(['latitude', 'longitude']);
+
         $response = $this->actingAs($this->user)->postJson('/api/attendance/check-in', [
+            'latitude' => 5.6200,
+            'longitude' => 95.4100,
+            'accuracy' => 250,
             'location_note' => 'Lokasi surat tugas',
             'photo' => UploadedFile::fake()->image('checkin.jpg'),
         ]);
 
         $response->assertOk()->assertJson(['success' => true]);
-        $this->assertDatabaseHas('attendance', [
-            'employee_id' => $this->employee->id,
-            'is_within_geofence' => true,
-            'is_dinas_luar' => true,
-        ]);
+        $saved = Attendance::where('employee_id', $this->employee->id)->first();
+        $this->assertNotNull($saved);
+        $this->assertTrue((bool) $saved->is_within_geofence);
+        $this->assertTrue((bool) $saved->is_dinas_luar);
+        $this->assertEqualsWithDelta(5.6200, (float) $saved->checkin_latitude, 0.0001);
     }
 
-    public function test_check_out_can_omit_gps_when_global_validation_is_disabled(): void
+    public function test_check_out_requires_gps_even_when_radius_validation_is_disabled_and_records_location(): void
     {
         Setting::set('enable_gps_validation', '0');
         $attendance = Attendance::create([
@@ -236,13 +276,25 @@ class AttendanceGpsValidationTest extends TestCase
             'status' => 'hadir',
         ]);
 
+        $this->actingAs($this->user)->postJson('/api/attendance/check-out', [
+            'location_note' => 'Lobi RSUCL',
+            'photo' => UploadedFile::fake()->image('checkout.jpg'),
+        ])->assertStatus(422)->assertJsonValidationErrors(['latitude', 'longitude']);
+        $this->assertNull($attendance->fresh()->check_out);
+
         $response = $this->actingAs($this->user)->postJson('/api/attendance/check-out', [
+            'latitude' => 5.6150,
+            'longitude' => 95.4050,
+            'accuracy' => 300,
             'location_note' => 'Lobi RSUCL',
             'photo' => UploadedFile::fake()->image('checkout.jpg'),
         ]);
 
         $response->assertOk()->assertJson(['success' => true]);
-        $this->assertNotNull($attendance->fresh()->check_out);
+        $saved = $attendance->fresh();
+        $this->assertNotNull($saved->check_out);
+        $this->assertEqualsWithDelta(5.6150, (float) $saved->checkout_latitude, 0.0001);
+        $this->assertEqualsWithDelta(95.4050, (float) $saved->checkout_longitude, 0.0001);
     }
 
     #[DataProvider('missingGpsFields')]

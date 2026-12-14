@@ -21,7 +21,8 @@ import {
   BadgeCheck,
   ChevronDown,
   User2,
-  UserX
+  UserX,
+  Pencil
 } from 'lucide-react';
 import qrCodeImg from '../../../imports/qr_code_cempaka_lima.png';
 import qrHrdImg from '../../../imports/qr_hrd_rsucl.png';
@@ -62,6 +63,13 @@ export const ResignationTab: React.FC = () => {
   const [showReviewModal, setShowReviewModal] = useState<boolean>(false);
   const [deactivatingId, setDeactivatingId] = useState<number | null>(null);
 
+  // ── STATE MODAL EDIT TANGGAL RESIGN ──────────────────────────────────────────
+  const [showEditDateModal, setShowEditDateModal] = useState<boolean>(false);
+  const [editingDateReq, setEditingDateReq] = useState<ResignationRequest | null>(null);
+  const [editRequestDate, setEditRequestDate] = useState<string>('');
+  const [editEffectiveDate, setEditEffectiveDate] = useState<string>('');
+  const [savingDates, setSavingDates] = useState<boolean>(false);
+
   // ── STATE MODAL CATAT ADMIN ─────────────────────────────────────────────────
   const [showAdminRecordModal, setShowAdminRecordModal] = useState<boolean>(false);
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -78,6 +86,11 @@ export const ResignationTab: React.FC = () => {
   const [showEmpDropdown, setShowEmpDropdown] = useState<boolean>(false);
   const empDropdownRef = useRef<HTMLDivElement>(null);
   // ────────────────────────────────────────────────────────────────────────────
+
+  const toInputDate = (dateStr?: string | null): string => {
+    if (!dateStr) return '';
+    return dateStr.includes('T') ? dateStr.split('T')[0] : dateStr.substring(0, 10);
+  };
 
   const parseLocalDate = (dateStr?: string | null): Date | null => {
     if (!dateStr) return null;
@@ -209,6 +222,41 @@ export const ResignationTab: React.FC = () => {
       alert(err?.response?.data?.message || err?.data?.message || err?.message || 'Gagal menonaktifkan akun pegawai.');
     } finally {
       setDeactivatingId(null);
+    }
+  };
+
+  // ── HANDLER EDIT TANGGAL RESIGN OLEH ADMIN / SUPER ADMIN ───────────────────
+  const openEditDateModal = (item: ResignationRequest) => {
+    setEditingDateReq(item);
+    setEditRequestDate(toInputDate(item.request_date));
+    setEditEffectiveDate(toInputDate(item.effective_date));
+    setShowEditDateModal(true);
+  };
+
+  const handleEditDateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDateReq) return;
+    if (!editEffectiveDate) {
+      alert('Tanggal efektif berhenti wajib diisi.');
+      return;
+    }
+
+    setSavingDates(true);
+    try {
+      const res = await resignationApi.updateDates(editingDateReq.id, {
+        effective_date: editEffectiveDate,
+        request_date: editRequestDate || undefined,
+      });
+      if (res.success) {
+        alert(res.message || 'Tanggal pengunduran diri berhasil diperbarui.');
+        setShowEditDateModal(false);
+        setEditingDateReq(null);
+        await fetchAllRequests();
+      }
+    } catch (err: any) {
+      alert(err?.data?.message || err?.response?.data?.message || err?.message || 'Gagal memperbarui tanggal pengunduran diri.');
+    } finally {
+      setSavingDates(false);
     }
   };
 
@@ -523,6 +571,18 @@ export const ResignationTab: React.FC = () => {
                         </span>
                       )}
 
+                      {/* ACTION BUTTON EDIT TANGGAL UNTUK ADMIN / SUPER ADMIN */}
+                      {isAdminOrSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => openEditDateModal(item)}
+                          title="Edit Tanggal Pengajuan / Efektif Berhenti"
+                          className="px-3 py-1.5 bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200 font-bold text-[12px] rounded-xl transition-all shadow-xs flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil size={13} /> Edit Tanggal
+                        </button>
+                      )}
+
                       {/* ACTION BUTTON HAPUS UNTUK ADMIN / SUPER ADMIN */}
                       {isAdminOrSuperAdmin && (
                         <button
@@ -560,7 +620,18 @@ export const ResignationTab: React.FC = () => {
 
                     <div className="md:col-span-4 bg-white p-3.5 rounded-xl border border-slate-200/60 flex flex-col justify-between space-y-2">
                       <div>
-                        <span className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">Tanggal Efektif Berhenti:</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">Tanggal Efektif Berhenti:</span>
+                          {isAdminOrSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => openEditDateModal(item)}
+                              className="text-[10.5px] font-bold text-amber-600 hover:text-amber-700 inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pencil size={11} /> Ubah
+                            </button>
+                          )}
+                        </div>
                         <p className="text-[14px] font-extrabold text-rose-600 mt-0.5">{efDateFormatted}</p>
                       </div>
 
@@ -662,6 +733,118 @@ export const ResignationTab: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* ── MODAL EDIT TANGGAL PENGUNDURAN DIRI ───────────────────────── */}
+      {showEditDateModal && editingDateReq && (() => {
+        const reqObj = parseLocalDate(editRequestDate);
+        const effObj = parseLocalDate(editEffectiveDate);
+        const previewNoticeDays = reqObj && effObj
+          ? Math.max(0, Math.round((effObj.getTime() - reqObj.getTime()) / (1000 * 60 * 60 * 24)))
+          : editingDateReq.notice_days;
+        const todayMidnight = new Date();
+        todayMidnight.setHours(0, 0, 0, 0);
+        const willAutoDeactivate =
+          editingDateReq.status === 'approved' &&
+          effObj !== null &&
+          effObj.getTime() <= todayMidnight.getTime() &&
+          editingDateReq.employee?.status !== 'inactive';
+        const willReactivate =
+          editingDateReq.status === 'approved' &&
+          editingDateReq.employee?.status === 'inactive' &&
+          effObj !== null &&
+          effObj.getTime() > todayMidnight.getTime();
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm animate-fadeIn">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-5 font-sans">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
+                    <Calendar size={16} />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">Edit Tanggal Pengunduran Diri</h3>
+                    <p className="text-[11px] text-slate-500">Khusus Admin / Super Admin</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setShowEditDateModal(false); setEditingDateReq(null); }}
+                  className="w-7 h-7 rounded-full bg-slate-100 text-slate-500 hover:bg-slate-200 flex items-center justify-center text-xs font-bold cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 text-[12px] space-y-1">
+                <p><span className="text-slate-400 font-medium">Pemohon:</span> <strong>{editingDateReq.employee?.user?.name}</strong></p>
+                <p><span className="text-slate-400 font-medium">Unit Kerja:</span> <strong>{editingDateReq.unit_kerja}</strong></p>
+                <p><span className="text-slate-400 font-medium">Notice Period Baru:</span> <strong className="text-rose-600">{previewNoticeDays} Hari</strong></p>
+              </div>
+
+              <form onSubmit={handleEditDateSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-[12px] font-bold text-slate-800 mb-1">
+                    Tanggal Pengajuan / Dicatat
+                  </label>
+                  <input
+                    type="date"
+                    value={editRequestDate}
+                    onChange={(e) => setEditRequestDate(e.target.value)}
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-2xl text-[12.5px] text-slate-800 bg-slate-50/50 focus:outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/10 font-medium"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[12px] font-bold text-slate-800 mb-1">
+                    Tanggal Efektif Berhenti <span className="text-rose-600">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={editEffectiveDate}
+                    onChange={(e) => setEditEffectiveDate(e.target.value)}
+                    required
+                    className="w-full px-3.5 py-2.5 border border-slate-200 rounded-2xl text-[12.5px] text-slate-800 bg-slate-50/50 focus:outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-500/10 font-medium"
+                  />
+                  <p className="text-[10.5px] text-slate-400 mt-1">
+                    Admin / Super Admin dapat menyesuaikan tanggal secara bebas sesuai kebutuhan (termasuk kurang dari 30 hari).
+                  </p>
+                </div>
+
+                {willAutoDeactivate && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-[11.5px] text-rose-800 font-medium">
+                    Pengajuan ini sudah disetujui dan tanggal efektif baru sudah tiba/lewat. Akun pegawai akan otomatis dinonaktifkan saat disimpan.
+                  </div>
+                )}
+
+                {willReactivate && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-[11.5px] text-emerald-800 font-medium">
+                    Karena tanggal efektif digeser ke masa mendatang, akun pegawai akan diaktifkan kembali hingga tanggal efektif baru tiba.
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => { setShowEditDateModal(false); setEditingDateReq(null); }}
+                    className="flex-1 py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[12.5px] rounded-xl transition-all cursor-pointer text-center"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingDates}
+                    className="flex-1 py-2.5 px-4 bg-amber-600 hover:bg-amber-700 font-bold text-[12.5px] text-white rounded-xl transition-all shadow-md cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {savingDates ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+                    {savingDates ? 'Menyimpan...' : 'Simpan Tanggal'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ── MODAL CATAT PENGUNDURAN DIRI OLEH ADMIN ────────────────────── */}
       {showAdminRecordModal && (
@@ -887,7 +1070,7 @@ export const ResignationTab: React.FC = () => {
 
         const formatLong = (dateStr: string) => {
           if (!dateStr) return '-';
-          const d = new Date(dateStr);
+          const d = parseLocalDate(dateStr) ?? new Date(dateStr);
           const months = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
           const days = ['Minggu','Senin','Selasa','Rabu','Kamis','Jumat','Sabtu'];
           return `${days[d.getDay()]}, ${d.getDate()} ${months[d.getMonth()]} ${d.getFullYear()}`;
@@ -980,8 +1163,8 @@ export const ResignationTab: React.FC = () => {
                       <tr className="text-center font-semibold text-slate-800">
                         <td className="border border-slate-800 p-2 text-left">{empName}</td>
                         <td className="border border-slate-800 p-2">{unitKerja}</td>
-                        <td className="border border-slate-800 p-2">{new Date(selectedResignDoc.request_date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</td>
-                        <td className="border border-slate-800 p-2 font-bold text-rose-700">{new Date(selectedResignDoc.effective_date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</td>
+                        <td className="border border-slate-800 p-2">{(parseLocalDate(selectedResignDoc.request_date) ?? new Date(selectedResignDoc.request_date)).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</td>
+                        <td className="border border-slate-800 p-2 font-bold text-rose-700">{(parseLocalDate(selectedResignDoc.effective_date) ?? new Date(selectedResignDoc.effective_date)).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })}</td>
                         <td className="border border-slate-800 p-2">{selectedResignDoc.notice_days} Hari</td>
                       </tr>
                     </tbody>

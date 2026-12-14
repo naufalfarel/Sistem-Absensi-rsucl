@@ -17,9 +17,11 @@ import {
   DepartmentModel,
   ScheduleAvailabilityItem,
   ScheduleAvailabilitySummary,
+  AlphaSummary,
 } from "../../../services/api";
 import { MonthYearDeptFilter } from "../ui/MonthYearDeptFilter";
 import { AttendanceLocationMap } from "../ui/AttendanceLocationMap";
+import { AlphaLeaderboardPanel } from "../ui/AlphaLeaderboardPanel";
 
 const statusConfig: Record<
   string,
@@ -98,6 +100,7 @@ export function HistoryTab() {
   });
   const [scheduleSummary, setScheduleSummary] =
     useState<ScheduleAvailabilitySummary | null>(null);
+  const [alphaSummary, setAlphaSummary] = useState<AlphaSummary | null>(null);
   const [selectedShift, setSelectedShift] =
     useState<ScheduleAvailabilityItem | null>(null);
   const [scheduleExpanded, setScheduleExpanded] = useState(false);
@@ -195,6 +198,7 @@ export function HistoryTab() {
           tidak_lengkap: d.tidak_lengkap,
         });
         setScheduleSummary(d.schedule_summary ?? null);
+        setAlphaSummary(d.alpha_summary ?? null);
       }
       if (recordsRes.success) {
         setRecords(recordsRes.data);
@@ -731,6 +735,58 @@ export function HistoryTab() {
           </div>
         );
       })()}
+
+      {/* Peringkat Alpha Terbanyak (Per Akun & Unit Bagian) */}
+      <AlphaLeaderboardPanel
+        alphaSummary={alphaSummary}
+        loading={loading}
+        modeLabel={
+          viewMode === "daily"
+            ? `Harian · ${formatDate(date)}`
+            : `Rentang · ${formatDate(dateFrom)} – ${formatDate(dateTo)}`
+        }
+        isDailyMode={viewMode === "daily"}
+        onSwitchToMonthly={() => {
+          const m = filterMonth > 0 ? filterMonth : new Date().getMonth() + 1;
+          const mm = String(m).padStart(2, "0");
+          const lastDay = new Date(filterYear, m, 0).getDate();
+          setFilterMonth(m);
+          setViewMode("range");
+          setDateFrom(`${filterYear}-${mm}-01`);
+          setDateTo(`${filterYear}-${mm}-${String(lastDay).padStart(2, "0")}`);
+        }}
+        activeDepartmentId={departmentId}
+        activeDepartmentLabel={
+          departments.find((d) => String(d.id) === String(departmentId))?.name
+        }
+        activeSearch={search}
+        onSelectEmployee={(emp) => {
+          const nextQuery =
+            emp.nik_ktp && emp.nik_ktp !== "-" ? emp.nik_ktp : emp.name;
+          setSearchVal(nextQuery);
+          setSearch(nextQuery);
+          setStatusFilter(["alpha"]);
+          setPage(1);
+        }}
+        onSelectDepartment={(dept) => {
+          if (dept.department_id === null) return;
+          const nextDept = String(dept.department_id);
+          if (departmentId === nextDept) {
+            setDepartmentId("");
+          } else {
+            setDepartmentId(nextDept);
+            setStatusFilter(["alpha"]);
+          }
+          setPage(1);
+        }}
+        onResetAlphaFilters={() => {
+          setSearchVal("");
+          setSearch("");
+          setDepartmentId("");
+          setStatusFilter([]);
+          setPage(1);
+        }}
+      />
 
       {/* Date Toggle and Picker */}
       <div className="flex flex-wrap gap-3 items-center justify-between">

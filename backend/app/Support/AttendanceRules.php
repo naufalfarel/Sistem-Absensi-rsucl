@@ -115,6 +115,85 @@ class AttendanceRules
     }
 
     /**
+     * Memvalidasi pasangan koordinat GPS (wajib numerik, valid di peta, dan bukan koordinat nol 0,0).
+     *
+     * @return array<string, mixed>
+     */
+    private static function validateCoordinatePair(
+        mixed $latitude,
+        mixed $longitude,
+        float $maxAccuracy,
+        int $maxAge
+    ): array {
+        if (! is_numeric($latitude) || ! is_numeric($longitude)) {
+            return self::invalidGpsResult(
+                'GPS_LOCATION_REQUIRED',
+                'Koordinat GPS belum tersedia. Aktifkan lokasi GPS perangkat Anda lalu coba kembali.',
+                $maxAccuracy,
+                $maxAge
+            );
+        }
+
+        $lat = (float) $latitude;
+        $lng = (float) $longitude;
+
+        if (! is_finite($lat) || ! is_finite($lng)
+            || $lat < -90 || $lat > 90
+            || $lng < -180 || $lng > 180
+            || (abs($lat) < 0.00001 && abs($lng) < 0.00001)) {
+            return self::invalidGpsResult(
+                'GPS_COORDINATES_INVALID',
+                'Koordinat GPS tidak valid. Muat ulang lokasi lalu coba kembali.',
+                $maxAccuracy,
+                $maxAge
+            );
+        }
+
+        return [
+            'valid' => true,
+            'latitude' => $lat,
+            'longitude' => $lng,
+        ];
+    }
+
+    /**
+     * Memvalidasi keberadaan GPS aktif untuk mode bebas radius / dinas luar agar posisi
+     * tetap wajib terekam di peta riwayat tanpa dibatasi radius atau akurasi ketat.
+     *
+     * @return array<string, mixed>
+     */
+    public static function validateActiveGpsPresence(
+        mixed $latitude,
+        mixed $longitude,
+        mixed $accuracy = null
+    ): array {
+        $maxAccuracy = self::gpsMaxAccuracyMeters();
+        $maxAge = self::gpsMaxAgeSeconds();
+        $coordCheck = self::validateCoordinatePair($latitude, $longitude, $maxAccuracy, $maxAge);
+        if (! $coordCheck['valid']) {
+            return $coordCheck;
+        }
+
+        $sanitizedAccuracy = null;
+        if (is_numeric($accuracy)) {
+            $parsedAccuracy = (float) $accuracy;
+            if (is_finite($parsedAccuracy) && $parsedAccuracy > 0) {
+                $sanitizedAccuracy = $parsedAccuracy;
+            }
+        }
+
+        return [
+            'valid' => true,
+            'code' => null,
+            'message' => null,
+            'retryable' => false,
+            'latitude' => $coordCheck['latitude'],
+            'longitude' => $coordCheck['longitude'],
+            'accuracy' => $sanitizedAccuracy,
+        ];
+    }
+
+    /**
      * Memvalidasi kualitas dan kesegaran satu pembacaan GPS dari perangkat.
      * `location_timestamp` menerima epoch milidetik dari Geolocation API,
      * epoch detik, atau string tanggal ISO sebagai fallback kompatibilitas.
@@ -131,28 +210,13 @@ class AttendanceRules
         $maxAccuracy = self::gpsMaxAccuracyMeters();
         $maxAge = self::gpsMaxAgeSeconds();
 
-        if (! is_numeric($latitude) || ! is_numeric($longitude)) {
-            return self::invalidGpsResult(
-                'GPS_LOCATION_REQUIRED',
-                'Koordinat GPS belum tersedia. Aktifkan lokasi, tunggu hingga GPS stabil, lalu coba kembali.',
-                $maxAccuracy,
-                $maxAge
-            );
+        $coordCheck = self::validateCoordinatePair($latitude, $longitude, $maxAccuracy, $maxAge);
+        if (! $coordCheck['valid']) {
+            return $coordCheck;
         }
 
-        $latitude = (float) $latitude;
-        $longitude = (float) $longitude;
-
-        if (! is_finite($latitude) || ! is_finite($longitude)
-            || $latitude < -90 || $latitude > 90
-            || $longitude < -180 || $longitude > 180) {
-            return self::invalidGpsResult(
-                'GPS_COORDINATES_INVALID',
-                'Koordinat GPS tidak valid. Muat ulang lokasi lalu coba kembali.',
-                $maxAccuracy,
-                $maxAge
-            );
-        }
+        $latitude = $coordCheck['latitude'];
+        $longitude = $coordCheck['longitude'];
 
         if (! is_numeric($accuracy)) {
             return self::invalidGpsResult(

@@ -143,4 +143,22 @@ class AttendanceGpsRulesTest extends TestCase
         $this->assertSame('outside', $outside['status']);
         $this->assertFalse($outside['is_within']);
     }
+
+    public function test_active_gps_presence_rejects_missing_or_zero_coords_and_accepts_coarse_coords(): void
+    {
+        $missing = AttendanceRules::validateActiveGpsPresence(null, null);
+        $zero = AttendanceRules::validateActiveGpsPresence(0, 0);
+        $validCoarse = AttendanceRules::validateActiveGpsPresence(5.55274, 95.33486, 420);
+
+        $this->assertFalse($missing['valid']);
+        $this->assertSame('GPS_LOCATION_REQUIRED', $missing['code']);
+
+        $this->assertFalse($zero['valid']);
+        $this->assertSame('GPS_COORDINATES_INVALID', $zero['code']);
+
+        $this->assertTrue($validCoarse['valid']);
+        $this->assertSame(5.55274, $validCoarse['latitude']);
+        $this->assertSame(95.33486, $validCoarse['longitude']);
+        $this->assertSame(420.0, $validCoarse['accuracy']);
+    }
 }
