@@ -175,7 +175,8 @@ export function AttendanceTab() {
           } else if (
             r.status === "izin" ||
             r.status === "sakit" ||
-            r.status === "cuti"
+            r.status === "cuti" ||
+            r.status === "cuti_khusus"
           ) {
             statusKey = "leave";
           } else if (r.status === "alpha") {

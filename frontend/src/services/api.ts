@@ -499,7 +499,16 @@ export interface AttendanceRecord {
   date: string;
   check_in: string | null;
   check_out: string | null;
-  status: "hadir" | "telat" | "izin" | "sakit" | "cuti" | "alpha";
+  status:
+    | "hadir"
+    | "telat"
+    | "izin"
+    | "sakit"
+    | "cuti"
+    | "cuti_khusus"
+    | "alpha"
+    | "belum_hadir"
+    | "tidak_ada_shift";
   display_status?: string | null;
   checkin_punctuality?: "tepat_waktu" | "toleransi" | "terlambat" | null;
   effective_checkin_time?: string | null;

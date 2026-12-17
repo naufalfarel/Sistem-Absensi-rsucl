@@ -330,23 +330,35 @@ class AttendanceController extends Controller
      */
     public function allToday(AbsenceReconciliationService $absenceService)
     {
-        $absenceService->reconcileOutstanding();
-        $absenceService->reconcileDate(today('Asia/Jakarta'));
+        $now = Carbon::now('Asia/Jakarta');
+        $todayCarbon = $now->copy()->startOfDay();
+        $todayStr = $todayCarbon->toDateString();
 
-        $todayStr = today()->toDateString();
-        $dayMap = [
-            0 => 'Minggu', 1 => 'Senin', 2 => 'Selasa',
-            3 => 'Rabu',   4 => 'Kamis', 5 => 'Jumat', 6 => 'Sabtu',
-        ];
-        $todayName = $dayMap[today()->dayOfWeek];
+        $absenceService->reconcileOutstanding($now);
+        $absenceService->reconcileDate($todayCarbon, $now);
 
-        // Ambil semua karyawan aktif beserta relasinya
-        $employees = Employee::with(['user', 'department', 'position', 'schedules'])
+        $hasWorkDateCol = Schema::hasColumn('employee_schedule', 'work_date');
+
+        // Ambil semua karyawan aktif tanpa memuat ribuan row work_date historis
+        $employees = Employee::with([
+            'user',
+            'department',
+            'position',
+            'schedules' => function ($query) use ($hasWorkDateCol) {
+                if ($hasWorkDateCol) {
+                    $query->wherePivotNull('work_date');
+                }
+            },
+            'schedules.children',
+        ])
             ->where('status', 'active')
             ->get();
 
+        $employeeIds = $employees->pluck('id')->all();
+
         // Ambil data absensi aktual hari ini (utamakan record yang sudah memiliki check_in dan check_out)
-        $attendancesList = Attendance::where('date', $todayStr)
+        $attendancesList = Attendance::with(['schedule', 'holiday', 'employee.user', 'employee.department', 'employee.position'])
+            ->whereDate('date', $todayStr)
             ->orderByRaw('CASE WHEN check_in IS NOT NULL AND check_out IS NOT NULL THEN 1 WHEN check_in IS NOT NULL THEN 2 WHEN check_out IS NOT NULL THEN 3 ELSE 4 END')
             ->orderBy('id', 'desc')
             ->get();
@@ -358,21 +370,26 @@ class AttendanceController extends Controller
             }
         }
 
-        // Pre-fetch roster tanggal spesifik (work_date) hari ini
-        $todayRosters = collect();
-        try {
-            if (Schema::hasColumn('employee_schedule', 'work_date')) {
-                $todayRosters = DB::table('employee_schedule')
-                    ->join('schedules', 'employee_schedule.schedule_id', '=', 'schedules.id')
-                    ->where('employee_schedule.work_date', $todayStr)
-                    ->whereNotNull('employee_schedule.work_date')
-                    ->select('employee_schedule.employee_id', 'schedules.*')
-                    ->get()
-                    ->keyBy('employee_id');
-            }
-        } catch (\Throwable $e) {
-            $todayRosters = collect();
-        }
+        // Pre-fetch cuti/izin disetujui dan hari libur nasional sekali di luar loop
+        $leavesToday = $employeeIds === []
+            ? collect()
+            : LeaveRequest::where('status', 'approved')
+                ->whereIn('employee_id', $employeeIds)
+                ->whereDate('start_date', '<=', $todayStr)
+                ->where(function ($q) use ($todayStr) {
+                    $q->where(function ($q2) use ($todayStr) {
+                        $q2->whereNull('actual_end_date')->whereDate('end_date', '>=', $todayStr);
+                    })->orWhere(function ($q2) use ($todayStr) {
+                        $q2->whereNotNull('actual_end_date')->whereDate('actual_end_date', '>=', $todayStr);
+                    });
+                })
+                ->get()
+                ->keyBy('employee_id');
+
+        $holiday = AttendanceRules::holidayOn($todayCarbon);
+        $holidayAssignedSet = $holiday
+            ? HolidayWorkAssignment::where('holiday_id', $holiday->id)->pluck('employee_id')->flip()
+            : collect();
 
         $records = [];
         foreach ($employees as $emp) {
@@ -380,9 +397,8 @@ class AttendanceController extends Controller
                 $att = $attendances->get($emp->id);
                 $records[] = $this->formatRecord($att, withEmployee: true);
             } else {
-                // Cari jadwal shift hari ini via AttendanceRules
-                $now = Carbon::now('Asia/Jakarta');
-                $schedule = AttendanceRules::resolveShiftFor($emp, $now, $now);
+                // Cari jadwal shift hari ini via AttendanceRules (Prioritas 1 -> 2 -> 3)
+                $schedule = AttendanceRules::resolveShiftFor($emp, $todayCarbon, $now);
 
                 $isOffShift = false;
                 if ($schedule) {
@@ -392,37 +408,28 @@ class AttendanceController extends Controller
                     }
                 }
 
-                if (! $schedule || $isOffShift) {
+                if ($leavesToday->has($emp->id)) {
+                    $leave = $leavesToday->get($emp->id);
+                    $status = $leave->type;
+                    $shiftName = $schedule ? $schedule->name : 'Cuti / Izin';
+                    $note = $leave->reason ?: 'Cuti / Izin Disetujui';
+                } elseif (! $schedule || $isOffShift) {
                     $status = 'tidak_ada_shift';
                     $shiftName = $schedule ? $schedule->name : 'Tidak Ada Shift';
                     $note = $isOffShift ? 'Libur Jaga (LJ) — Tidak Wajib Absen' : 'Hari Libur / Tidak Ada Shift';
+                } elseif ($emp->join_date && $emp->join_date->gt($todayCarbon)) {
+                    $status = 'tidak_ada_shift';
+                    $shiftName = $schedule->name;
+                    $note = 'Belum Mulai Bekerja';
                 } else {
                     $shiftName = $schedule->name;
 
-                    // Evaluasi apakah batas waktu check-in sudah terlewati
-                    $now = Carbon::now('Asia/Jakarta');
-                    $shiftStart = $schedule->start_time; // "HH:mm:ss"
-                    $resolvedCloseTime = $schedule->checkin_window_end_time;
-                    if (empty($resolvedCloseTime)) {
-                        $startCarbon = Carbon::parse($schedule->start_time);
-                        $endCarbon = Carbon::parse($schedule->end_time);
-                        if ($endCarbon->lt($startCarbon)) {
-                            $endCarbon->addDay();
-                        }
-                        $duration = $startCarbon->diffInMinutes($endCarbon);
-                        $half = (int) ($duration / 2);
-                        $resolvedCloseTime = $startCarbon->copy()->addMinutes($half)->format('H:i:s');
-                    }
-                    $shiftStartCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($shiftStart);
-                    $closeLimitCarbon = Carbon::today('Asia/Jakarta')->setTimeFromTimeString($resolvedCloseTime);
-
-                    // Cek jika hari libur nasional
-                    $holiday = AttendanceRules::holidayOn(Carbon::today('Asia/Jakarta'));
-                    $isAssigned = $holiday ? AttendanceRules::isAssignedToWorkOnHoliday($emp, $holiday) : false;
-
-                    if ($holiday && ! $isAssigned) {
+                    if ($holiday && ! $holidayAssignedSet->has($emp->id)) {
                         $status = 'belum_hadir';
                         $note = 'Hari Libur (Tidak Wajib)';
+                    } elseif ($absenceService->isCheckinWindowClosed($todayCarbon, $schedule, $now)) {
+                        $status = 'alpha';
+                        $note = 'Tidak Hadir Tanpa Keterangan'.($holiday ? ' (Mangkir Penugasan)' : '');
                     } else {
                         $status = 'belum_hadir';
                         $note = 'Belum Absen Masuk';
@@ -450,7 +457,7 @@ class AttendanceController extends Controller
                         'nik_ktp' => $emp->nik_ktp,
                         'department' => $emp->department?->name ?? 'Umum',
                         'position' => $emp->position?->name ?? 'Staff',
-                        'profile_picture' => $emp->user?->profile_picture ? url($emp->user->profile_picture) : null,
+                        'profile_picture' => $this->formatPhotoUrl($emp->user?->profile_picture),
                     ],
                 ];
             }
@@ -1363,11 +1370,11 @@ class AttendanceController extends Controller
     private function formatRecord(Attendance $r, bool $withEmployee = false): array
     {
         $shiftName = 'Tidak Ada Shift';
-        if ($r->schedule_id) {
-            $sched = Schedule::find($r->schedule_id);
-            if ($sched) {
-                $shiftName = $sched->name;
-            }
+        $sched = $r->relationLoaded('schedule') && $r->schedule
+            ? $r->schedule
+            : ($r->schedule_id ? Schedule::find($r->schedule_id) : null);
+        if ($sched) {
+            $shiftName = $sched->name;
         }
 
         if (($shiftName === 'Tidak Ada Shift' || empty($shiftName)) && $r->employee && $r->date) {

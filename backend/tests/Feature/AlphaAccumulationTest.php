@@ -96,6 +96,130 @@ class AlphaAccumulationTest extends TestCase
         $this->assertDatabaseMissing('attendance', ['employee_id' => $offEmployee->id]);
     }
 
+    public function test_all_today_and_reconcile_convert_reguler_fallback_parent_and_english_day_staff_to_alpha_after_cutoff(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $deptAsuransi = Department::create(['name' => 'Asuransi']);
+        $deptIgd = Department::create(['name' => 'IGD']);
+
+        $parentOffice = Schedule::create([
+            'name' => 'Administrasi / Staff Office',
+            'start_time' => null,
+            'end_time' => null,
+            'parent_id' => null,
+            'status' => 'approved',
+        ]);
+        $childWeekday = Schedule::create([
+            'name' => "Normal Senin s/d Jum'at (08:30-17:00)",
+            'start_time' => '08:30:00',
+            'end_time' => '17:00:00',
+            'checkin_window_end_time' => '12:45:00',
+            'parent_id' => $parentOffice->id,
+            'status' => 'approved',
+        ]);
+        Schedule::create([
+            'name' => 'Sabtu (08:30-13:00)',
+            'start_time' => '08:30:00',
+            'end_time' => '13:00:00',
+            'checkin_window_end_time' => '10:45:00',
+            'parent_id' => $parentOffice->id,
+            'status' => 'approved',
+        ]);
+        $offSchedule = Schedule::create([
+            'name' => 'Libur / OFF',
+            'start_time' => '00:00:00',
+            'end_time' => '00:00:00',
+            'parent_id' => null,
+            'status' => 'approved',
+        ]);
+
+        // 1. Pegawai kantor tanpa baris eksplisit employee_schedule (Prioritas 3 fallback ke Administrasi / Staff Office)
+        $officeEmp = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Izzi Islamiati Tara', 'role' => 'employee'])->id,
+            'department_id' => $deptAsuransi->id,
+            'nik_ktp' => 'ALPHA-OFFICE-001',
+            'join_date' => '2026-01-01',
+            'status' => 'active',
+        ]);
+
+        // 2. Pegawai dengan parent schedule di employee_schedule memakai nama hari bahasa Inggris ('Thursday')
+        $parentEmp = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Pegawai Parent EN', 'role' => 'employee'])->id,
+            'department_id' => $deptIgd->id,
+            'nik_ktp' => 'ALPHA-PARENT-002',
+            'join_date' => '2026-01-01',
+            'status' => 'active',
+        ]);
+        $parentEmp->schedules()->attach($parentOffice->id, ['day_of_week' => 'Thursday', 'work_date' => null]);
+
+        // 3. Pegawai eksplisit Libur / OFF di hari Kamis (tidak boleh jatuh ke Prioritas 3)
+        $offEmp = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Pegawai Libur Kamis', 'role' => 'employee'])->id,
+            'department_id' => $deptAsuransi->id,
+            'nik_ktp' => 'ALPHA-OFF-003',
+            'join_date' => '2026-01-01',
+            'status' => 'active',
+        ]);
+        $offEmp->schedules()->attach($offSchedule->id, ['day_of_week' => 'Kamis', 'work_date' => null]);
+
+        // 4. Pegawai cuti khusus disetujui di hari Kamis (harus tampil cuti_khusus, bukan belum_hadir / alpha)
+        $leaveEmp = Employee::create([
+            'user_id' => User::factory()->create(['name' => 'Pegawai Cuti Khusus', 'role' => 'employee'])->id,
+            'department_id' => $deptAsuransi->id,
+            'nik_ktp' => 'ALPHA-LEAVE-004',
+            'join_date' => '2026-01-01',
+            'status' => 'active',
+        ]);
+        LeaveRequest::create([
+            'employee_id' => $leaveEmp->id,
+            'type' => 'cuti_khusus',
+            'start_date' => '2026-12-17',
+            'end_date' => '2026-12-17',
+            'reason' => 'Cuti menikah',
+            'status' => 'approved',
+        ]);
+
+        Sanctum::actingAs($admin);
+
+        // Sebelum jam tutup absen (10:00 WIB) -> masih belum_hadir, belum menjadi alpha
+        Carbon::setTestNow(Carbon::parse('2026-12-17 10:00:00', 'Asia/Jakarta'));
+        $morningRes = $this->getJson('/api/attendance/all-today');
+        $morningRes->assertOk();
+        $morningByEmp = collect($morningRes->json('data'))->keyBy('employee.id');
+        $this->assertSame('belum_hadir', $morningByEmp[$officeEmp->id]['status']);
+        $this->assertSame("Normal Senin s/d Jum'at (08:30-17:00)", $morningByEmp[$officeEmp->id]['shift_name']);
+        $this->assertSame('belum_hadir', $morningByEmp[$parentEmp->id]['status']);
+        $this->assertSame('tidak_ada_shift', $morningByEmp[$offEmp->id]['status']);
+        $this->assertSame('cuti_khusus', $morningByEmp[$leaveEmp->id]['status']);
+        $this->assertDatabaseMissing('attendance', ['employee_id' => $officeEmp->id, 'date' => '2026-12-17']);
+
+        // Setelah jam kerja/window berakhir (20:26 WIB) -> officeEmp & parentEmp wajib otomatis masuk Alpha
+        Carbon::setTestNow(Carbon::parse('2026-12-17 20:26:00', 'Asia/Jakarta'));
+        $eveningRes = $this->getJson('/api/attendance/all-today');
+        $eveningRes->assertOk();
+        $eveningByEmp = collect($eveningRes->json('data'))->keyBy('employee.id');
+        $this->assertSame('alpha', $eveningByEmp[$officeEmp->id]['status']);
+        $this->assertSame("Normal Senin s/d Jum'at (08:30-17:00)", $eveningByEmp[$officeEmp->id]['shift_name']);
+        $this->assertSame('alpha', $eveningByEmp[$parentEmp->id]['status']);
+        $this->assertSame('tidak_ada_shift', $eveningByEmp[$offEmp->id]['status']);
+        $this->assertSame('cuti_khusus', $eveningByEmp[$leaveEmp->id]['status']);
+
+        $this->assertDatabaseHas('attendance', [
+            'employee_id' => $officeEmp->id,
+            'schedule_id' => $childWeekday->id,
+            'date' => '2026-12-17',
+            'status' => 'alpha',
+        ]);
+        $this->assertDatabaseHas('attendance', [
+            'employee_id' => $parentEmp->id,
+            'schedule_id' => $childWeekday->id,
+            'date' => '2026-12-17',
+            'status' => 'alpha',
+        ]);
+        $this->assertDatabaseMissing('attendance', ['employee_id' => $offEmp->id, 'date' => '2026-12-17']);
+        $this->assertDatabaseMissing('attendance', ['employee_id' => $leaveEmp->id, 'date' => '2026-12-17']);
+    }
+
     private function createScheduledEmployee(string $scheduleName = 'Shift Pagi'): Employee
     {
         $department = Department::create(['name' => 'Rawat Jalan']);
