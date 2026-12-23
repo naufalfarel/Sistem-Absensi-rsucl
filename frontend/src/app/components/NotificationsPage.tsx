@@ -99,6 +99,10 @@ export function NotificationsPage({ onUpdateCount, onNavigate, userRole = 'emplo
     const title = (n.title || '').toLowerCase();
     const body = (n.body || '').toLowerCase();
     const text = `${type} ${title} ${body}`;
+    if (n.data?.correction_id) {
+      onNavigate('corrections');
+      return;
+    }
 
     if (userRole === 'pj_bagian') {
       // Jika notifikasi staf yang membutuhkan persetujuan/konfirmasi PJ

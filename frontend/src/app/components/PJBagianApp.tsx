@@ -1,3 +1,5 @@
+import { AttendanceCorrections } from './AttendanceCorrections';
+import { ClockAlert } from 'lucide-react';
 import React, { useState, useEffect } from 'react';
 import { Home, MapPin, History, Bell, User, LogOut, Menu, X, Clock, CheckSquare, CalendarDays, FileText, BookOpen, ShieldAlert, UserCheck } from 'lucide-react';
 import logoImg from '../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
@@ -21,7 +23,7 @@ import { DisciplinaryPage } from './DisciplinaryPage';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 import { notificationApi, leaveApi, overtimeApi, resignationApi, settingApi } from '../../services/api';
 
-type Tab = 'dashboard' | 'attendance' | 'history' | 'overtime_personal' | 'approvals' | 'shift_proposals' | 'staff_attendance' | 'notifications' | 'profile' | 'leave' | 'assignment' | 'resignation' | 'guide' | 'disciplinary';
+type Tab = 'corrections' | 'dashboard' | 'attendance' | 'history' | 'overtime_personal' | 'approvals' | 'shift_proposals' | 'staff_attendance' | 'notifications' | 'profile' | 'leave' | 'assignment' | 'resignation' | 'guide' | 'disciplinary';
 
 interface PJBagianAppProps {
   onLogout: () => void;
@@ -101,6 +103,7 @@ export function PJBagianApp({ onLogout, user: propUser }: PJBagianAppProps) {
 
   const renderPage = () => {
     switch (activeTab) {
+      case 'corrections': return <AttendanceCorrections key="personal" mode="personal" />;
       case 'dashboard':
         return (
           <PJBagianDashboard
@@ -113,7 +116,7 @@ export function PJBagianApp({ onLogout, user: propUser }: PJBagianAppProps) {
       case 'attendance':
         return <ErrorBoundary><AttendancePage /></ErrorBoundary>;
       case 'history':
-        return <HistoryPage />;
+        return <HistoryPage onCorrection={() => setActiveTab('corrections')} />;
       case 'overtime_personal':
         return <OvertimeRequestPage />;
       case 'approvals':
@@ -167,6 +170,7 @@ export function PJBagianApp({ onLogout, user: propUser }: PJBagianAppProps) {
   ];
 
   const personalProposalItems: { id: Tab; icon: any; label: string; badge?: number }[] = [
+    { id: 'corrections', icon: ClockAlert, label: 'Lupa Absen' },
     { id: 'leave', icon: FileText, label: 'Pengajuan Cuti & Sakit' },
     ...(enableOvertime ? [{ id: 'overtime_personal' as Tab, icon: Clock, label: 'Pengajuan Lembur' }] : []),
     { id: 'assignment', icon: FileText, label: 'Pengajuan Surat Tugas' },

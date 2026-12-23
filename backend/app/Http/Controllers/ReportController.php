@@ -673,6 +673,9 @@ class ReportController extends Controller
             ->sortBy(fn($emp) => ($emp->department?->name ?? 'Umum') . '_' . ($emp->user?->name ?? 'Karyawan'));
 
         // Query HANYA data absensi yang terlambat pada bulan & tahun tersebut (Langsung & Sangat Cepat)
+        $corrected = \App\Models\AttendanceCorrection::where('status', 'approved')
+            ->whereYear('work_date', $year)->whereMonth('work_date', $month)
+            ->whereNotNull('attendance_id')->pluck('attendance_id')->flip();
         $lateAttendances = Attendance::with(['schedule'])
             ->whereYear('date', $year)
             ->whereMonth('date', $month)
@@ -727,7 +730,7 @@ class ReportController extends Controller
                     $lateMins = 1;
                 }
 
-                $deduction = $lateMins * $ratePerMinute;
+                $deduction = $corrected->has($r->id) ? 0 : $lateMins * $ratePerMinute;
                 $employeeLateMinutes += $lateMins;
 
                 $details[] = [
@@ -738,10 +741,11 @@ class ReportController extends Controller
                     'check_in'       => $checkIn ? substr($checkIn, 0, 5) : '--:--',
                     'late_minutes'   => $lateMins,
                     'deduction'      => $deduction,
+                    'correction_exempt' => $corrected->has($r->id),
                 ];
             }
 
-            $totalEmpDeduction = $employeeLateMinutes * $ratePerMinute;
+            $totalEmpDeduction = array_sum(array_column($details, 'deduction'));
             $grandTotalLateMinutes += $employeeLateMinutes;
             $grandTotalDeduction += $totalEmpDeduction;
 

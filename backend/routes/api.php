@@ -4,6 +4,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\EmployeeController;
 use App\Http\Controllers\AttendanceController;
+use App\Http\Controllers\AttendanceCorrectionController;
 use App\Http\Controllers\LeaveRequestController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\ReportController;
@@ -64,7 +65,17 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/notifications/{notification}', [NotificationController::class, 'delete']);
 
     // ── Fitur Absensi Mandiri (Karyawan & Admin)
-    // Mengecek apakah hari ini sudah melakukan absensi (Check-in/Check-out)
+    // Pengajuan lupa absen dan persetujuan HRD
+    Route::prefix('attendance-corrections')->controller(AttendanceCorrectionController::class)->group(function () {
+        Route::get('/', 'index');
+        Route::get('/preview', 'preview');
+        Route::get('/count', 'count')->middleware('admin');
+        Route::post('/', 'store');
+        Route::get('/{correction}/photo', 'photo');
+        Route::put('/{id}/review', 'review')->middleware('admin');
+    });
+
+    // Mengecek status absensi hari ini
     Route::get('/attendance/today',   [AttendanceController::class, 'today']);
     // Mengambil daftar riwayat absensi diri sendiri pada bulan/tahun tertentu
     Route::get('/attendance/history', [AttendanceController::class, 'history']);

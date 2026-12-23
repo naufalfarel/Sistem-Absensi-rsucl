@@ -531,6 +531,7 @@ export function DashboardHome({ onNavigate }: { onNavigate: (tab: string) => voi
             <div className="p-3 space-y-1">
               {[
                 { label: 'Absensi Check-Out', icon: Clock, tab: 'attendance' },
+                { label: 'Lupa Absen', icon: Clock, tab: 'corrections' },
                 { label: 'Riwayat Kehadiran', icon: TrendingUp, tab: 'history' },
                 { label: 'Ajukan Cuti', icon: Calendar, tab: 'profile-leave' },
                 { label: 'Profil Saya', icon: User, tab: 'profile' },

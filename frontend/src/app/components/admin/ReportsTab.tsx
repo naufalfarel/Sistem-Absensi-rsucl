@@ -3658,6 +3658,7 @@ export function ReportsTab() {
                       <span className="inline-block px-2 py-0.5 bg-red-100 text-red-800 rounded font-mono font-bold text-[11px] mb-0.5">
                         +{d.late_minutes} Menit
                       </span>
+                      {d.correction_exempt && <p className="text-emerald-700">Koreksi HRD · Bebas potongan</p>}
                       <p className="text-[11.5px] font-extrabold text-red-700 font-mono">Rp {d.deduction.toLocaleString('id-ID')}</p>
                     </div>
                   </div>

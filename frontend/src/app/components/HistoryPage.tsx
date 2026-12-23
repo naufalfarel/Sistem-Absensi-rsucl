@@ -70,7 +70,7 @@ const MONTHS = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustu
  * rentang waktu cepat (7 hari, 1 bulan, 3 bulan, custom per bulan), grafik distribusi sebaran,
  * pencarian dinamis, dan tabulasi kategori status absensi (Hadir, Terlambat, Izin/Sakit).
  */
-export function HistoryPage() {
+export function HistoryPage({onCorrection}: {onCorrection?: () => void}) {
   const now = new Date();
 
   // Filter status aktif ('Semua', 'Hadir', 'Terlambat', 'Izin/Sakit')
@@ -113,6 +113,7 @@ export function HistoryPage() {
   const rangeFiltered = applyDateRange(allRecords, rangeMode, customMonth, customYear);
 
   const mapped = rangeFiltered.map(r => ({
+    corrected: r.note?.startsWith('Koreksi lupa absen #'),
     rawDate: r.date,
     date:     formatDate(r.date),
     checkIn:  r.check_in  ? r.check_in.substring(0, 5)  : '--',
@@ -191,6 +192,7 @@ export function HistoryPage() {
           <h1 className="text-xl font-semibold text-gray-900">Riwayat Absensi</h1>
           <p className="text-[13px] text-gray-500 mt-0.5">Rekap kehadiran Anda</p>
         </div>
+        {onCorrection && <button className="rounded-xl bg-green-50 text-green-800 font-semibold text-xs p-3" onClick={onCorrection}>Lupa Absen</button>}
       </div>
 
       {/* ── Range Filter Bar ───────────────────────────────────── */}
@@ -355,6 +357,7 @@ export function HistoryPage() {
                 <div className="flex items-center gap-2">
                   <Calendar size={14} className="text-gray-400" />
                   <span className="text-[13px] font-semibold text-gray-800">{record.date}</span>
+                  {record.corrected && <span className="text-xs text-green-800">Koreksi HRD</span>}
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-gray-400">Shift {record.shift}</span>

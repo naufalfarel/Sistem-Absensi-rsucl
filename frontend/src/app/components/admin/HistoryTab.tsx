@@ -1355,6 +1355,7 @@ export function HistoryTab() {
                             }
                           ).label,
                 },
+                ...(selected.note?.startsWith("Koreksi lupa absen #") ? [{ l: "Sumber", v: selected.note }] : []),
                 ...(selected.checkin_location_note
                   ? [{ l: "Posisi", v: selected.checkin_location_note }]
                   : []),

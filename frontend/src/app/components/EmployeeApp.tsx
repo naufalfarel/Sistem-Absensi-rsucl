@@ -1,3 +1,5 @@
+import { AttendanceCorrections } from './AttendanceCorrections';
+import { ClockAlert } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { Home, MapPin, History, Bell, User, LogOut, Menu, X, BookOpen, Clock, FileText, Calendar, ShieldAlert } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -18,7 +20,7 @@ import { ErrorBoundary } from './ui/ErrorBoundary';
 import { notificationApi, settingApi } from '../../services/api';
 
 // Tipe union untuk mendefinisikan tab navigasi yang valid pada dashboard karyawan
-type Tab = 'dashboard' | 'attendance' | 'history' | 'notifications' | 'profile' | 'guide' | 'overtime' | 'leave' | 'assignment' | 'schedule' | 'resignation' | 'disciplinary';
+type Tab = 'corrections' | 'dashboard' | 'attendance' | 'history' | 'notifications' | 'profile' | 'guide' | 'overtime' | 'leave' | 'assignment' | 'schedule' | 'resignation' | 'disciplinary';
 
 /**
  * Interface properti untuk komponen EmployeeApp.
@@ -121,6 +123,7 @@ export function EmployeeApp({ onLogout }: EmployeeAppProps) {
 
   // Item Navigasi Menu Pengajuan
   const proposalNavItems: { id: Tab; icon: typeof Home; label: string; badge?: number }[] = [
+    { id: 'corrections', icon: ClockAlert, label: 'Lupa Absen' },
     { id: 'leave',      icon: FileText,   label: 'Pengajuan Cuti & Sakit' },
     ...(enableOvertime ? [{ id: 'overtime' as Tab,   icon: Clock as any,      label: 'Pengajuan Lembur' }] : []),
     { id: 'assignment', icon: FileText,   label: 'Pengajuan Surat Tugas' },
@@ -131,6 +134,7 @@ export function EmployeeApp({ onLogout }: EmployeeAppProps) {
 
   const renderPage = () => {
     switch (activeTab) {
+      case 'corrections': return <AttendanceCorrections key="personal" mode="personal" />;
       case 'dashboard': 
         return (
           <DashboardHome 
@@ -144,7 +148,7 @@ export function EmployeeApp({ onLogout }: EmployeeAppProps) {
           />
         );
       case 'attendance': return <ErrorBoundary><AttendancePage /></ErrorBoundary>;
-      case 'history': return <HistoryPage />;
+      case 'history': return <HistoryPage onCorrection={() => handleTabChange('corrections')} />;
       case 'schedule': return <EmployeeSchedulePage />;
       case 'leave': return <LeaveRequestPage onBack={() => handleTabChange('dashboard')} />;
       case 'overtime': return <OvertimeRequestPage />;

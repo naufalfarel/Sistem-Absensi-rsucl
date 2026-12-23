@@ -103,6 +103,10 @@ export function NotificationsTab({ onUpdateCount, onNavigate }: NotificationsTab
     const title = (n.title || '').toLowerCase();
     const body = (n.body || '').toLowerCase();
     const text = `${type} ${title} ${body}`;
+    if (n.data?.correction_id) {
+      onNavigate('corrections');
+      return;
+    }
 
     if (text.includes('usulan shift') || text.includes('persetujuan shift') || type === 'shift_approval' || type === 'shift-approval') {
       onNavigate('shift_approval');

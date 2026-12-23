@@ -1,3 +1,6 @@
+import { corrections } from '../../services/corrections';
+import { AttendanceCorrections } from './AttendanceCorrections';
+import { ClockAlert } from 'lucide-react';
 import { useState, useEffect, Fragment } from "react";
 import { useAuth } from "../../context/AuthContext";
 import {
@@ -91,6 +94,7 @@ const sidebarItems = [
   { id: "schedule", icon: CalendarDays, label: "Jadwal Shift" },
   { id: "shift_approval", icon: CheckSquare, label: "Persetujuan Shift Baru" },
   { id: "holidays", icon: CalendarDays, label: "Kalender Libur" },
+  { id: "corrections", icon: ClockAlert, label: "Lupa Absen", badge: 0 },
   { id: "leave", icon: FileText, label: "Pengajuan Cuti", badge: 0 },
   { id: "overtime", icon: Clock, label: "Lembur", badge: 0 },
   { id: "assignment", icon: FileText, label: "Pengajuan Surat Tugas" },
@@ -251,6 +255,8 @@ export function AdminApp({ onLogout }: AdminAppProps) {
   // Jumlah notifikasi sistem admin yang belum dibaca
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
+  const [correctionCount, setCorrectionCount] = useState(0);
+  const refreshCorrections = () => corrections.count().then(res => setCorrectionCount(res.count)).catch(console.error);
   const [pendingOvertimeCount, setPendingOvertimeCount] = useState(0);
   const [pendingRegistrationCount, setPendingRegistrationCount] = useState(0);
   const [pendingShiftCount, setPendingShiftCount] = useState(0);
@@ -366,11 +372,13 @@ export function AdminApp({ onLogout }: AdminAppProps) {
   // Pemuatan data awal saat komponen terpasang di DOM dan inisialisasi polling notifikasi (20 detik)
   useEffect(() => {
     loadData();
+    refreshCorrections();
     fetchUnreadNotificationsCount();
     fetchPendingOvertimeCount();
     fetchPendingRegistrationCount();
     fetchPendingShiftCount();
     const interval = setInterval(() => {
+      refreshCorrections();
       fetchUnreadNotificationsCount();
       fetchPendingOvertimeCount();
       fetchPendingRegistrationCount();
@@ -773,6 +781,7 @@ export function AdminApp({ onLogout }: AdminAppProps) {
       if (item.id === "onboarding") {
         return { ...item, badge: pendingRegistrationCount };
       }
+      if (item.id === "corrections") return { ...item, badge: correctionCount };
       if (item.id === "leave") {
         return { ...item, badge: reportSummary?.pending_leave ?? 0 };
       }
@@ -819,7 +828,7 @@ export function AdminApp({ onLogout }: AdminAppProps) {
       },
       {
         title: "Permohonan & Persetujuan",
-        items: ["leave", "overtime", "assignment", "resignation", "disciplinary"].map(getItem).filter(Boolean),
+        items: ["leave", "corrections", "overtime", "assignment", "resignation", "disciplinary"].map(getItem).filter(Boolean),
       },
       {
         title: "Pengaturan",
@@ -1761,6 +1770,9 @@ export function AdminApp({ onLogout }: AdminAppProps) {
           {activeTab === "schedule" && <ScheduleTab />}
           {activeTab === "shift_approval" && <ShiftApprovalTab />}
           {activeTab === "holidays" && <HolidaysTab />}
+          {activeTab === "corrections" && (
+            <AttendanceCorrections mode="hr" onUpdate={() => { refreshCorrections(); refreshReportSummary(); }} />
+          )}
           {activeTab === "leave" && (
             <LeaveTab onUpdateCount={refreshReportSummary} />
           )}

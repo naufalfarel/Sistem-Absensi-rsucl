@@ -254,6 +254,10 @@ export function PJBagianDashboard({ pendingLeaveCount, pendingOvertimeCount, pen
         </div>
       </div>
 
+      <div className="mb-4 flex flex-wrap gap-2 text-xs font-semibold">
+        <button className="rounded-xl border border-green-200 bg-white text-green-800 px-3 min-h-11" onClick={() => onNavigate('corrections')}>Lupa Absen Saya</button>
+      </div>
+
       {/* Hari Libur Banner */}
       {todayHoliday && (
         <div className={`mb-5 rounded-2xl border p-4 text-[13px] leading-relaxed shadow-sm ${
