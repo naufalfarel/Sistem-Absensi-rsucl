@@ -39,15 +39,11 @@ class HolidaySeeder extends Seeder
             ['date' => '2026-06-16', 'name' => 'Tahun Baru Islam 1448 H (1 Muharam)'],
             ['date' => '2026-08-17', 'name' => 'Hari Proklamasi Kemerdekaan RI'],
             ['date' => '2026-08-25', 'name' => 'Maulid Nabi Muhammad SAW'],
-            ['date' => '2026-12-24', 'name' => 'Cuti Bersama Hari Raya Natal'],
             ['date' => '2026-12-25', 'name' => 'Hari Raya Natal'],
         ];
 
         foreach ($holidays as $h) {
-            Holiday::updateOrCreate(
-                ['date' => $h['date']],
-                ['name' => $h['name']]
-            );
+            Holiday::whereDate('date', $h['date'])->updateOrCreate([], ['date' => $h['date'], 'name' => $h['name']]);
         }
     }
 }

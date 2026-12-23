@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Attendance;
 use App\Models\LeaveRequest;
 use App\Models\Notification;
 use App\Models\Setting;
@@ -46,6 +47,7 @@ class LeaveRequestController extends Controller
                     'employee_id'   => $employee->id,
                     'employee_name' => $employee->user?->name,
                     ...LeaveQuotaHelper::quotaInfo($employee, $now),
+                    ...LeaveQuotaHelper::personalCalendar($employee),
                 ],
             ]);
         }
@@ -62,6 +64,7 @@ class LeaveRequestController extends Controller
                     'employee_id'   => $employee->id,
                     'employee_name' => $employee->user?->name,
                     ...LeaveQuotaHelper::quotaInfo($employee, $now),
+                    ...LeaveQuotaHelper::personalCalendar($employee),
                 ],
             ]);
         }
@@ -114,7 +117,7 @@ class LeaveRequestController extends Controller
         $periodStart = LeaveQuotaHelper::currentPeriodStart($now);
         $periodLabel = $periodStart->copy()->locale('id')->isoFormat('D MMMM YYYY')
             . ' – '
-            . $periodStart->copy()->addYear()->subDay()->locale('id')->isoFormat('D MMMM YYYY');
+            . LeaveQuotaHelper::nextReset($periodStart)->subDay()->locale('id')->isoFormat('D MMMM YYYY');
         $defaultQuota = (int) Setting::get('annual_leave_quota_days', '12');
 
         $result = $employees->map(function ($emp) use ($bulkQuotas) {
@@ -182,7 +185,7 @@ class LeaveRequestController extends Controller
         $user = $request->user();
 
         // Siapkan query pengambilan data beserta relasi profil karyawan & reviewer (admin)
-        $query = LeaveRequest::with(['employee.user', 'employee.department', 'reviewer', 'specialLeaveCategory'])
+        $query = LeaveRequest::with(['employee.user', 'employee.department', 'reviewer', 'pjReviewer', 'specialLeaveCategory'])
                              ->orderBy('created_at', 'desc');
 
         if ($request->query('personal') == '1') {
@@ -214,7 +217,11 @@ class LeaveRequestController extends Controller
             }
         }
 
-        $requests = $query->get()->map(fn($lr) => $this->format($lr));
+        $leaves = $query->get();
+        $employees = $leaves->pluck('employee')->filter()->unique('id');
+        $calendar = LeaveQuotaHelper::holidayCalendar($employees->pluck('id')->all());
+        $quotas = LeaveQuotaHelper::bulkQuotaInfo($employees, now(), $calendar);
+        $requests = $leaves->map(fn($lr) => $this->format($lr, $quotas[$lr->employee_id] ?? null, $calendar));
 
         return response()->json(['success' => true, 'data' => $requests]);
     }
@@ -322,11 +329,9 @@ class LeaveRequestController extends Controller
         // Hanya berlaku untuk pengajuan bertipe 'cuti'. Izin, sakit, dan cuti_khusus tidak dibatasi.
         // Jika Admin, validasi ini dilewati agar admin bisa mencatat cuti lama / melakukan penyesuaian historis
         if ($data['type'] === 'cuti' && !$user->isAdmin()) {
-            $now           = \Carbon\Carbon::now();
-            $remaining     = LeaveQuotaHelper::remainingDays($employee, $now);
             $startDate     = \Carbon\Carbon::parse($data['start_date']);
             $endDate       = \Carbon\Carbon::parse($data['end_date']);
-            $daysRequested = LeaveQuotaHelper::countLeaveDays($startDate, $endDate, $employee);
+            $daysRequested = LeaveQuotaHelper::countLeaveDays($startDate, $endDate, $employee, $data['unit_kerja'] ?? null);
 
             // ── Aturan Baru: Diajukan paling lambat 2 minggu (14 hari) sebelum pelaksanaan ──
             $today = \Carbon\Carbon::today();
@@ -353,14 +358,9 @@ class LeaveRequestController extends Controller
             }
 
             // ── Aturan 2: Kuota Tahunan ──────────────────────────────────────
-            if ($daysRequested > $remaining) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "Sisa kuota cuti Anda hanya {$remaining} hari. Anda mengajukan {$daysRequested} hari. Silakan sesuaikan tanggal pengajuan.",
-                    'errors'  => [
-                        'quota' => ["Sisa kuota cuti Anda hanya {$remaining} hari. Anda mengajukan {$daysRequested} hari."],
-                    ],
-                ], 422);
+            $error = LeaveQuotaHelper::quotaError($employee, $startDate, $endDate, $data['unit_kerja'] ?? null);
+            if ($error) {
+                return response()->json(['success' => false, 'message' => $error, 'errors' => ['quota' => [$error]]], 422);
             }
 
             // ── Aturan 3: Maksimal 4 hari cuti per bulan kalender ────────────
@@ -386,7 +386,7 @@ class LeaveRequestController extends Controller
                 $monthEnd   = \Carbon\Carbon::create($y, $mo, 1)->endOfMonth();
                 $overlapStart = $startDate->copy()->max($monthStart);
                 $overlapEnd   = $endDate->copy()->min($monthEnd);
-                $newDaysThisMonth = LeaveQuotaHelper::countLeaveDays($overlapStart, $overlapEnd, $employee);
+                $newDaysThisMonth = LeaveQuotaHelper::countLeaveDays($overlapStart, $overlapEnd, $employee, $data['unit_kerja'] ?? null);
 
                 // Hitung cuti yang sudah committed di bulan ini
                 $existingDaysThisMonth = LeaveQuotaHelper::committedDaysInMonth($employee, $y, $mo);
@@ -448,7 +448,7 @@ class LeaveRequestController extends Controller
                 $monthEnd   = \Carbon\Carbon::create($y, $mo, 1)->endOfMonth();
                 $overlapStart = $startDate->copy()->max($monthStart);
                 $overlapEnd   = $endDate->copy()->min($monthEnd);
-                $newDaysThisMonth = LeaveQuotaHelper::countLeaveDays($overlapStart, $overlapEnd, $employee);
+                $newDaysThisMonth = LeaveQuotaHelper::countLeaveDays($overlapStart, $overlapEnd, $employee, $data['unit_kerja'] ?? null);
 
                 // Hitung sakit yang sudah committed di bulan ini (dikecualikan hari Minggu)
                 $q = $employee->leaveRequests()
@@ -689,33 +689,7 @@ class LeaveRequestController extends Controller
         ]);
 
         if ($user->isAdmin()) {
-            // Generate attendance records immediately
-            $start = \Carbon\Carbon::parse($lr->start_date);
-            $end = \Carbon\Carbon::parse($lr->effective_end_date);
-            for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
-                if (LeaveQuotaHelper::isExcludedLeaveDate($date, $employee, $lr->unit_kerja)) {
-                    continue;
-                }
-                $dateStr = $date->toDateString();
-                \App\Models\Attendance::updateOrCreate(
-                    [
-                        'employee_id' => $lr->employee_id,
-                        'date'        => $dateStr,
-                    ],
-                    [
-                        'status'             => $lr->type === 'cuti_khusus' ? 'cuti' : $lr->type,
-                        'check_in'           => null,
-                        'check_out'          => null,
-                        'note'               => "Masa " . ucfirst($lr->type) . ": " . $lr->reason . " (Diinput Admin)",
-                        'latitude'           => null,
-                        'longitude'          => null,
-                        'accuracy'           => null,
-                        'is_within_geofence' => false,
-                        'image_check_in'     => null,
-                        'image_check_out'    => null,
-                    ]
-                );
-            }
+            $this->syncLeaveAttendance($lr, true);
         } else {
             // Kirim notifikasi sistem ke PJ Bagian departemen karyawan (jika ada),
             // atau ke admin jika departemen tidak memiliki PJ Bagian.
@@ -933,18 +907,9 @@ class LeaveRequestController extends Controller
 
             // ── Cek Kuota Cuti saat Approve oleh Admin (Safety-Net) ──────────────────────────────────
             if ($newStatus === 'approved' && $lr->type === 'cuti') {
-                $employee      = $lr->employee;
-                $now           = \Carbon\Carbon::now();
-                $quota         = LeaveQuotaHelper::quotaDays($employee);
-                $alreadyUsed   = LeaveQuotaHelper::usedDays($employee, $now);
-                $daysThisReq   = LeaveQuotaHelper::countLeaveDays($lr->start_date, $lr->effective_end_date, $employee);
-
-                if (($alreadyUsed + $daysThisReq) > $quota) {
-                    $remaining = max(0, $quota - $alreadyUsed);
-                    return response()->json([
-                        'success' => false,
-                        'message' => "Tidak bisa menyetujui: sisa kuota cuti karyawan ini hanya {$remaining} hari, pengajuan ini membutuhkan {$daysThisReq} hari. Tolak pengajuan ini atau kurangi kuota yang sudah disetujui terlebih dahulu.",
-                    ], 422);
+                $error = LeaveQuotaHelper::quotaError($lr->employee, $lr->start_date, $lr->effective_end_date, $lr->unit_kerja, true);
+                if ($error) {
+                    return response()->json(['success' => false, 'message' => $error], 422);
                 }
             }
 
@@ -963,32 +928,7 @@ class LeaveRequestController extends Controller
 
             // Jika disetujui, buat/perbarui record absensi harian karyawan tersebut
             if ($newStatus === 'approved') {
-                $start = \Carbon\Carbon::parse($lr->start_date);
-                $end = \Carbon\Carbon::parse($lr->effective_end_date);
-                for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
-                    if (LeaveQuotaHelper::isExcludedLeaveDate($date, $lr->employee, $lr->unit_kerja)) {
-                        continue;
-                    }
-                    $dateStr = $date->toDateString();
-                    \App\Models\Attendance::updateOrCreate(
-                        [
-                            'employee_id' => $lr->employee_id,
-                            'date'        => $dateStr,
-                        ],
-                        [
-                            'status'             => $lr->type === 'cuti_khusus' ? 'cuti' : $lr->type, // cuti_khusus dipetakan sebagai 'cuti' di record absensi
-                            'check_in'           => null,
-                            'check_out'          => null,
-                            'note'               => "Masa " . ucfirst($lr->type) . ": " . $lr->reason,
-                            'latitude'           => null,
-                            'longitude'          => null,
-                            'accuracy'           => null,
-                            'is_within_geofence' => false,
-                            'image_check_in'     => null,
-                            'image_check_out'    => null,
-                        ]
-                    );
-                }
+                $dates = $this->syncLeaveAttendance($lr);
 
                 // Hapus penugasan shift tanggal-spesifik (work_date) yang konflik dengan masa cuti/sakit ini.
                 // Ini memastikan kalender bulanan konsisten: shift manual tidak menimpa status cuti yang sudah disetujui.
@@ -997,7 +937,7 @@ class LeaveRequestController extends Controller
                 \Illuminate\Support\Facades\DB::table('employee_schedule')
                     ->where('employee_id', $lr->employee_id)
                     ->whereNotNull('work_date')
-                    ->whereBetween('work_date', [$start->toDateString(), $end->toDateString()])
+                    ->whereIn('work_date', $dates)
                     ->delete();
             }
 
@@ -1010,8 +950,8 @@ class LeaveRequestController extends Controller
                 default       => ucfirst($lr->type),
             };
             $notifBody = $newStatus === 'approved'
-                ? "Pengajuan {$typeLabel} Anda untuk " . $lr->start_date->toDateString() . " s/d " . $lr->end_date->toDateString() . " telah disetujui. Jadwal shift Anda pada rentang tanggal tersebut telah otomatis disesuaikan menjadi status {$typeLabel}." . ($data['admin_note'] ? ' Catatan admin: ' . $data['admin_note'] : '')
-                : "Pengajuan {$typeLabel} Anda untuk " . $lr->start_date->toDateString() . " s/d " . $lr->end_date->toDateString() . " ditolak." . ($data['admin_note'] ? ' Catatan admin: ' . $data['admin_note'] : '');
+                ? "Pengajuan {$typeLabel} Anda untuk " . $lr->start_date->toDateString() . " s/d " . $lr->end_date->toDateString() . " telah disetujui. Jadwal shift Anda pada rentang tanggal tersebut telah otomatis disesuaikan menjadi status {$typeLabel}." . (($data['admin_note'] ?? null) ? ' Catatan admin: ' . $data['admin_note'] : '')
+                : "Pengajuan {$typeLabel} Anda untuk " . $lr->start_date->toDateString() . " s/d " . $lr->end_date->toDateString() . " ditolak." . (($data['admin_note'] ?? null) ? ' Catatan admin: ' . $data['admin_note'] : '');
             Notification::create([
                 'user_id' => $lr->employee->user_id,
                 'title'   => 'Pengajuan ' . $typeLabel . ' ' . $statusLabel,
@@ -1309,29 +1249,25 @@ class LeaveRequestController extends Controller
             $updateData['shortened_reason'] = trim($adminNote);
         }
 
+        $oldStart = $lr->start_date->toDateString();
+        $oldEnd = $lr->effective_end_date->toDateString();
         $lr->update($updateData);
 
         // Jika permohonan disetujui, bersihkan data kehadiran pseudo di luar rentang baru
         if ($lr->status === 'approved') {
             \App\Models\Attendance::where('employee_id', $lr->employee_id)
                 ->whereIn('status', ['cuti', 'izin', 'sakit'])
+                ->whereDate('date', '>=', $oldStart)
+                ->whereDate('date', '<=', $oldEnd)
+                ->whereNull('check_in')
+                ->whereNull('check_out')
                 ->where(function($q) use ($newStart, $newEnd) {
-                    $q->where('date', '<', $newStart->toDateString())
-                      ->orWhere('date', '>', $newEnd->toDateString());
+                    $q->whereDate('date', '<', $newStart->toDateString())
+                      ->orWhereDate('date', '>', $newEnd->toDateString());
                 })
                 ->delete();
 
-            // Sinkronkan record absensi otomatis di dalam rentang yang diedit.
-            // Record absensi riil (memiliki jam masuk/keluar) tidak disentuh.
-            \App\Models\Attendance::where('employee_id', $lr->employee_id)
-                ->whereBetween('date', [$newStart->toDateString(), $newEnd->toDateString()])
-                ->whereIn('status', ['cuti', 'izin', 'sakit'])
-                ->whereNull('check_in')
-                ->whereNull('check_out')
-                ->update([
-                    'status' => $newType === 'cuti_khusus' ? 'cuti' : $newType,
-                    'note'   => 'Masa ' . ucfirst(str_replace('_', ' ', $newType)) . ': ' . $lr->reason,
-                ]);
+            $this->syncLeaveAttendance($lr);
         }
 
         // Kirim notifikasi ke pegawai
@@ -1398,14 +1334,44 @@ class LeaveRequestController extends Controller
     }
 
 
+    /** Sinkronkan hanya tanggal efektif, tanpa menimpa jam presensi pegawai. */
+    private function syncLeaveAttendance(LeaveRequest $leave, bool $inputAdmin = false): array
+    {
+        $dates = LeaveQuotaHelper::effectiveDates(
+            $leave->start_date, $leave->effective_end_date, $leave->employee, $leave->unit_kerja
+        );
+        $attributes = [
+            'status' => $leave->type === 'cuti_khusus' ? 'cuti' : $leave->type,
+            'note' => 'Masa ' . ucfirst(str_replace('_', ' ', $leave->type)) . ': ' . $leave->reason
+                . ($inputAdmin ? ' (Diinput Admin)' : ''),
+            'is_within_geofence' => false,
+        ];
+        foreach ($dates as $date) {
+            $record = Attendance::withTrashed()->where('employee_id', $leave->employee_id)
+                ->whereDate('date', $date)->first();
+            if (!$record) {
+                Attendance::create(['employee_id' => $leave->employee_id, 'date' => $date, ...$attributes]);
+            } elseif (!$record->check_in && !$record->check_out && in_array($record->status, ['cuti', 'izin', 'sakit', 'alpha'], true)) {
+                $record->fill($attributes);
+                if ($record->trashed()) {
+                    $record->restore();
+                } else {
+                    $record->save();
+                }
+            }
+        }
+        return $dates;
+    }
+
     /**
      * Memformat output data pengajuan cuti/izin/sakit untuk response JSON API.
      * 
      * @param LeaveRequest $lr
      * @return array
      */
-    private function format(LeaveRequest $lr): array
+    private function format(LeaveRequest $lr, ?array $quota = null, ?array $calendar = null): array
     {
+        $dates = LeaveQuotaHelper::effectiveDates($lr->start_date, $lr->effective_end_date, $lr->employee, $lr->unit_kerja, $calendar);
         return [
             'id'                        => $lr->id,
             'type'                      => $lr->type,
@@ -1423,7 +1389,8 @@ class LeaveRequestController extends Controller
             'shortened_at'       => $lr->shortened_at?->toDateTimeString(),
             'cancellation_reason'=> $lr->cancellation_reason,
             'cancelled_at'       => $lr->cancelled_at?->toDateTimeString(),
-            'days'               => $lr->days_count,
+            'days'               => count($dates),
+            'effective_dates'    => $dates,
             'reason'             => $lr->reason,
             'posisi'             => $lr->posisi,
             'unit_kerja'         => $lr->unit_kerja,
@@ -1444,7 +1411,7 @@ class LeaveRequestController extends Controller
                 'nik_ktp'    => $lr->employee?->nik_ktp,
                 'department' => $lr->employee?->department?->name,
                 'phone'      => $lr->employee?->phone,
-                'quota_info' => $lr->employee ? LeaveQuotaHelper::quotaInfo($lr->employee, \Carbon\Carbon::now()) : null,
+                'quota_info' => $quota ?? ($lr->employee ? LeaveQuotaHelper::quotaInfo($lr->employee, \Carbon\Carbon::now()) : null),
             ],
             'reviewer'           => $lr->reviewer ? ['name' => $lr->reviewer->name] : null,
             'pj_reviewer'        => $lr->pjReviewer ? ['name' => $lr->pjReviewer->name] : null,

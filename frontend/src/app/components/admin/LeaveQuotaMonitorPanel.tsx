@@ -2,6 +2,8 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   AlertTriangle,
   Calendar,
+  Clock,
+  AlertOctagon,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -17,6 +19,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { quotaSummary, quotaLabels, type QuotaStatus } from '../../../utils/leaveQuotaStatus';
 import * as XLSX from 'xlsx';
 import {
   DepartmentModel,
@@ -33,16 +36,18 @@ interface LeaveQuotaMonitorPanelProps {
 }
 
 type RoleFilter = 'all' | 'employee' | 'pj_bagian';
-type QuotaStatusFilter = 'all' | 'available' | 'low' | 'empty';
+type QuotaStatusFilter = 'all' | QuotaStatus;
 type SortKey = 'remaining_asc' | 'used_desc' | 'name_asc' | 'department_asc';
 
 const ITEMS_PER_PAGE = 25;
 
-function getQuotaStatus(remaining: number): Exclude<QuotaStatusFilter, 'all'> {
-  if (remaining <= 0) return 'empty';
-  if (remaining <= 3) return 'low';
-  return 'available';
-}
+const badgeStyles = {
+  available: { badge: 'bg-green-50 text-green-700 border-green-200', bar: 'bg-green-600' },
+  low: { badge: 'bg-amber-50 text-amber-800 border-amber-200', bar: 'bg-amber-500' },
+  waiting: { badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', bar: 'bg-indigo-500' },
+  empty: { badge: 'bg-red-50 text-red-700 border-red-200', bar: 'bg-red-500' },
+  over: { badge: 'bg-rose-100 text-rose-900 border-rose-300', bar: 'bg-rose-800' },
+} satisfies Record<QuotaStatus, { badge: string; bar: string }>;
 
 function getInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean);
@@ -177,21 +182,9 @@ export function LeaveQuotaMonitorPanel({
   }, [items, deptFilter, searchQuery]);
 
   const statusCounts = useMemo(() => {
-    let available = 0;
-    let low = 0;
-    let empty = 0;
-    for (const item of scopedForStatusCards) {
-      const st = getQuotaStatus(item.remaining);
-      if (st === 'available') available++;
-      else if (st === 'low') low++;
-      else empty++;
-    }
-    return {
-      all: scopedForStatusCards.length,
-      available,
-      low,
-      empty,
-    };
+    const counts: Record<QuotaStatus, number> = { available: 0, low: 0, waiting: 0, empty: 0, over: 0 };
+    for (const item of scopedForStatusCards) counts[quotaSummary(item).status]++;
+    return { all: scopedForStatusCards.length, ...counts };
   }, [scopedForStatusCards]);
 
   const filteredAndSorted = useMemo(() => {
@@ -199,7 +192,7 @@ export function LeaveQuotaMonitorPanel({
       statusFilter === 'all'
         ? scopedForStatusCards
         : scopedForStatusCards.filter(
-            (i) => getQuotaStatus(i.remaining) === statusFilter,
+            (i) => quotaSummary(i).status === statusFilter,
           );
 
     return [...list].sort((a, b) => {
@@ -259,14 +252,7 @@ export function LeaveQuotaMonitorPanel({
     if (filteredAndSorted.length === 0) return;
 
     const rows = filteredAndSorted.map((item, idx) => {
-      const status = getQuotaStatus(item.remaining);
-      const statusLabel =
-        status === 'empty'
-          ? 'Habis'
-          : status === 'low'
-            ? 'Menipis'
-            : 'Tersedia';
-
+      const { actual, pendingExcess, label } = quotaSummary(item);
       return {
         No: idx + 1,
         Nama: item.employee_name ?? '-',
@@ -280,8 +266,10 @@ export function LeaveQuotaMonitorPanel({
         'Kuota Tahunan (Hari)': item.quota,
         'Terpakai / Disetujui (Hari)': item.used,
         'Menunggu Persetujuan (Hari)': item.pending,
-        'Sisa Kuota (Hari)': item.remaining,
-        'Status Kuota': statusLabel,
+        'Sisa Aktual (Hari)': actual,
+        'Bisa Diajukan (Hari)': item.remaining,
+        'Pengajuan Melebihi Sisa (Hari)': pendingExcess,
+        'Status Kuota': label,
         'Izin Sakit (Hari)': item.sakit_days ?? 0,
         'Cuti Khusus (Hari)': item.cuti_khusus_days ?? 0,
         Periode: item.period_label,
@@ -297,14 +285,16 @@ export function LeaveQuotaMonitorPanel({
       { wch: 24 },
       { wch: 26 },
       { wch: 20 },
-      { wch: 16 },
-      { wch: 18 },
-      { wch: 18 },
-      { wch: 14 },
-      { wch: 13 },
-      { wch: 14 },
-      { wch: 15 },
-      { wch: 28 },
+      { wch: 23 },
+      { wch: 29 },
+      { wch: 31 },
+      { wch: 22 },
+      { wch: 24 },
+      { wch: 35 },
+      { wch: 20 },
+      { wch: 20 },
+      { wch: 22 },
+      { wch: 36 },
     ];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Pantau Kuota Cuti');
@@ -340,7 +330,8 @@ export function LeaveQuotaMonitorPanel({
               Kuota tahunan otomatis terhitung dari pengajuan{' '}
               <span className="font-semibold text-gray-700">Cuti & Izin</span>{' '}
               pada periode berjalan. Izin Sakit & Cuti Khusus tidak memotong
-              kuota.
+              kuota. Sisa aktual hanya memperhitungkan yang disetujui.
+              Pengajuan yang menunggu ACC mengurangi jumlah hari yang bisa diajukan.
             </p>
           </div>
         </div>
@@ -367,8 +358,8 @@ export function LeaveQuotaMonitorPanel({
         </div>
       </div>
 
-      {/* 4 Kartu Ringkasan Sederhana (Klik untuk Filter) */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      {/* Ringkasan dan filter status */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
         {[
           {
             key: 'all' as QuotaStatusFilter,
@@ -381,8 +372,8 @@ export function LeaveQuotaMonitorPanel({
           },
           {
             key: 'available' as QuotaStatusFilter,
-            label: 'Kuota Aman (≥ 4 hr)',
-            sub: 'Sisa kuota mencukupi',
+            label: quotaLabels.available,
+            sub: 'Bisa diajukan ≥ 4 hari',
             value: statusCounts.available,
             color: '#16A34A',
             bg: '#DCFCE7',
@@ -390,27 +381,46 @@ export function LeaveQuotaMonitorPanel({
           },
           {
             key: 'low' as QuotaStatusFilter,
-            label: 'Hampir Habis (1–3 hr)',
-            sub: 'Perlu diperhatikan',
+            label: quotaLabels.low,
+            sub: 'Bisa diajukan 1–3 hari',
             value: statusCounts.low,
             color: '#D97706',
             bg: '#FEF3C7',
             icon: AlertTriangle,
           },
           {
+            key: 'waiting' as QuotaStatusFilter,
+            label: quotaLabels.waiting,
+            sub: 'Seluruh sisa sedang diajukan',
+            value: statusCounts.waiting,
+            color: '#4F46E5',
+            bg: '#EEF2FF',
+            icon: Clock,
+          },
+          {
             key: 'empty' as QuotaStatusFilter,
-            label: 'Kuota Habis (0 hr)',
-            sub: 'Tidak ada sisa cuti',
+            label: quotaLabels.empty,
+            sub: 'Sisa aktual 0 hari',
             value: statusCounts.empty,
             color: '#DC2626',
             bg: '#FEE2E2',
             icon: XCircle,
+          },
+          {
+            key: 'over' as QuotaStatusFilter,
+            label: quotaLabels.over,
+            sub: 'Disetujui melebihi hak cuti',
+            value: statusCounts.over,
+            color: '#9F1239',
+            bg: '#FFE4E6',
+            icon: AlertOctagon,
           },
         ].map((card) => {
           const isActive = statusFilter === card.key;
           return (
             <button
               key={card.key}
+              aria-pressed={isActive}
               type="button"
               onClick={() =>
                 setStatusFilter((prev) =>
@@ -518,7 +528,7 @@ export function LeaveQuotaMonitorPanel({
             onChange={(e) => setSortBy(e.target.value as SortKey)}
             className="w-full px-3 py-2 border border-gray-200 rounded-xl text-[12px] font-semibold text-gray-700 bg-gray-50 focus:bg-white focus:outline-none focus:border-[#16A34A] cursor-pointer"
           >
-            <option value="remaining_asc">Urutkan: Sisa Paling Sedikit</option>
+            <option value="remaining_asc">Urutkan: Bisa Diajukan Paling Sedikit</option>
             <option value="used_desc">Urutkan: Terpakai Terbanyak</option>
             <option value="name_asc">Urutkan: Nama (A–Z)</option>
             <option value="department_asc">Urutkan: Unit Bagian (A–Z)</option>
@@ -598,13 +608,13 @@ export function LeaveQuotaMonitorPanel({
                     <th className="py-3 px-4">Pegawai / PJ Bagian</th>
                     <th className="py-3 px-4">Unit Bagian & Jabatan</th>
                     <th className="py-3 px-4 min-w-[210px]">Pemakaian Kuota</th>
-                    <th className="py-3 px-4">Sisa & Status</th>
+                    <th className="py-3 px-4 min-w-[155px]">Sisa & Status</th>
                     <th className="py-3 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50 text-[12px]">
                   {pageItems.map((item) => {
-                    const status = getQuotaStatus(item.remaining);
+                    const { status, actual, pendingExcess, label } = quotaSummary(item);
                     const quota = Math.max(0, item.quota);
                     const usedPct =
                       quota > 0
@@ -622,30 +632,7 @@ export function LeaveQuotaMonitorPanel({
                       !failedImages[item.employee_id];
                     const name = item.employee_name ?? '-';
 
-                    const badgeStyle =
-                      status === 'empty'
-                        ? {
-                            label: 'Habis',
-                            bg: 'bg-red-50',
-                            text: 'text-red-700',
-                            border: 'border-red-200',
-                            bar: 'bg-red-500',
-                          }
-                        : status === 'low'
-                          ? {
-                              label: 'Menipis',
-                              bg: 'bg-amber-50',
-                              text: 'text-amber-800',
-                              border: 'border-amber-200',
-                              bar: 'bg-amber-500',
-                            }
-                          : {
-                              label: 'Tersedia',
-                              bg: 'bg-green-50',
-                              text: 'text-[#15803D]',
-                              border: 'border-green-200',
-                              bar: 'bg-[#16A34A]',
-                            };
+                    const badgeStyle = badgeStyles[status];
 
                     return (
                       <tr
@@ -733,7 +720,7 @@ export function LeaveQuotaMonitorPanel({
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="font-semibold text-gray-700">
-                                Terpakai {item.used} / {item.quota} hr
+                                Disetujui {item.used} / {item.quota} hari
                               </span>
                               {item.is_custom_quota && (
                                 <span className="px-1.5 py-0.2 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[9.5px] font-semibold">
@@ -761,7 +748,12 @@ export function LeaveQuotaMonitorPanel({
                             <div className="flex flex-wrap items-center gap-2 text-[10px] text-gray-500">
                               {item.pending > 0 && (
                                 <span className="font-semibold text-amber-700">
-                                  Menunggu ACC: {item.pending} hr
+                                  Menunggu ACC {item.pending} hari
+                                </span>
+                              )}
+                              {pendingExcess > 0 && (
+                                <span className="font-semibold text-rose-800">
+                                  Pengajuan melebihi sisa {pendingExcess} hari
                                 </span>
                               )}
                               {(item.sakit_days ?? 0) > 0 && (
@@ -779,15 +771,12 @@ export function LeaveQuotaMonitorPanel({
                         {/* Sisa & Status */}
                         <td className="py-3 px-4">
                           <div className="flex flex-col items-start gap-1">
-                            <span
-                              className={`text-[14px] font-extrabold ${badgeStyle.text}`}
-                            >
-                              {item.remaining} hari
+                            <span className={actual < 0 ? 'font-bold text-rose-800' : 'font-semibold text-gray-800'}>
+                              Sisa aktual {actual} hari
                             </span>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeStyle.bg} ${badgeStyle.text} ${badgeStyle.border}`}
-                            >
-                              {badgeStyle.label}
+                            <span className="text-[11px] text-gray-600">Bisa diajukan {item.remaining} hari</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeStyle.badge}`}>
+                              {label}
                             </span>
                           </div>
                         </td>

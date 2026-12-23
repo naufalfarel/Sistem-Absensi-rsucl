@@ -1,3 +1,4 @@
+import { leaveRange } from '../../../utils/leaveCalendar';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { CheckCircle2, XCircle, Clock, FileText, Trash2, Paperclip, AlertCircle, Calendar, ChevronDown, Search, X, Printer, Edit3, BarChart3 } from 'lucide-react';
 import { leaveApi, LeaveRequest, departmentApi, DepartmentModel, employeeApi, Employee, specialLeaveApi, SpecialLeaveCategory } from '../../../services/api';
@@ -414,7 +415,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
         res = await leaveApi.reject(id, note);
       }
       if (res.success) {
-        setRequests(prev => prev.map(r => r.id === id ? res.data : r));
+        await loadRequests();
         loadPossibleReturns();
         setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
@@ -435,7 +436,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     try {
       const res = await leaveApi.cancelAdmin(id, reason);
       if (res.success) {
-        setRequests(prev => prev.map(r => r.id === id ? res.data : r));
+        await loadRequests();
         loadPossibleReturns();
         setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
@@ -464,7 +465,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     try {
       const res = await leaveApi.editAdmin(id, type, startDate, endDate, note);
       if (res.success) {
-        setRequests(prev => prev.map(r => r.id === id ? res.data : r));
+        await loadRequests();
         loadPossibleReturns();
         setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
@@ -494,7 +495,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     try {
       const res = await leaveApi.delete(id);
       if (res.success) {
-        setRequests(prev => prev.filter(r => r.id !== id));
+        await loadRequests();
         setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
@@ -508,7 +509,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
     try {
       const res = await leaveApi.deleteAllProcessed();
       if (res.success) {
-        setRequests(prev => prev.filter(r => r.status === 'pending'));
+        await loadRequests();
         setQuotaRefreshSignal(s => s + 1);
         if (onUpdateCount) onUpdateCount();
       }
@@ -833,7 +834,7 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
           
           const effectiveEnd = req.effective_end_date || req.end_date;
           const isPast = effectiveEnd < todayStr;
-          const showShorten = req.days > 1 && !isPast;
+          const showShorten = (req.actual_end_date || req.end_date) > req.start_date && !isPast;
           const showCancel = !isPast;
 
           return (
@@ -864,17 +865,17 @@ export function LeaveTab({ onUpdateCount }: LeaveTabProps) {
                       </div>
                       <p className="text-[12px] text-gray-500 mb-1">{req.employee?.department || 'Karyawan'}</p>
                       {req.employee?.quota_info && (
-                        <div className="flex items-center gap-2 my-1.5 px-2.5 py-1 bg-emerald-50/90 border border-emerald-200 rounded-xl text-[11px] font-semibold w-fit shadow-2xs">
-                          <span className="text-emerald-800">Akumulasi Cuti Disetujui: <strong>{req.employee.quota_info.used}</strong> / {req.employee.quota_info.quota} hari</span>
-                          <span className="text-emerald-300">•</span>
-                          <span className="text-emerald-700">Sisa Kuota: <strong>{req.employee.quota_info.remaining}</strong> hari</span>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 my-1.5 px-2.5 py-1 bg-emerald-50/90 border border-emerald-200 rounded-xl text-[11px] font-semibold w-fit shadow-2xs">
+                          <span className="text-emerald-800">Disetujui <strong>{req.employee.quota_info.used}</strong> dari {req.employee.quota_info.quota} hari</span>
+                          <span>Menunggu <strong>{req.employee.quota_info.pending}</strong> hari</span>
+                          <span>Tersedia <strong>{req.employee.quota_info.remaining}</strong> hari</span>
                         </div>
                       )}
                       <div className="flex items-center gap-4 flex-wrap">
                         <div className="flex items-center gap-1.5">
                           <Clock size={12} className="text-gray-400" />
                           <span className="text-[12px] text-gray-600 font-medium">
-                            {formatDate(req.start_date)}{req.actual_end_date ? ` – ${formatDate(req.actual_end_date)}` : (req.days > 1 ? ` – ${formatDate(req.end_date)}` : '')} ({req.days} hari efektif)
+                            {leaveRange(req, formatDate)}
                           </span>
                         </div>
                         <span className="text-[11px] text-gray-400">Diajukan: {formatDate(req.created_at)}</span>

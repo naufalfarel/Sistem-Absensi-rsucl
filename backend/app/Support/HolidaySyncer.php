@@ -31,6 +31,9 @@ class HolidaySyncer
             
             $count = 0;
             $blocklist = [
+                // RSUCL hanya libur pada 25 Desember dalam rentang 24–26 Desember 2026.
+                '2026-12-24',
+                '2026-12-26',
                 '2026-02-15', // Isra Mikraj salah/ganda (Correct is 16 Jan 2026)
                 '2026-01-29', // Imlek 2025 ganda
                 '2026-05-13', // Waisak ganda
@@ -45,10 +48,7 @@ class HolidaySyncer
                     if ($isHoliday) {
                         $name = $details['summary'][0] ?? 'Hari Libur';
                         
-                        Holiday::updateOrCreate(
-                            ['date' => $dateStr],
-                            ['name' => $name]
-                        );
+                        Holiday::whereDate('date', $dateStr)->updateOrCreate([], ['date' => $dateStr, 'name' => $name]);
                         $count++;
                     }
                 }

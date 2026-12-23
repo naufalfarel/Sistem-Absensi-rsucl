@@ -1,3 +1,4 @@
+import { leaveCalendar } from '../../utils/leaveCalendar';
 import { useState, useEffect, useRef } from "react";
 import {
   ChevronRight,
@@ -590,27 +591,10 @@ export function ProfilePage({
     loadCategories();
   }, []);
 
-  const countWorkDays = (startStr: string, endStr: string): number => {
-    if (!startStr || !endStr) return 0;
-    const start = new Date(startStr);
-    const end   = new Date(endStr);
-    if (start > end) return 0;
-
-    let count = 0;
-    const cur = new Date(start);
-    while (cur <= end) {
-      if (cur.getDay() !== 0) { // Exclude Sunday
-        count++;
-      }
-      cur.setDate(cur.getDate() + 1);
-    }
-    return count;
-  };
-
-  const calcDays = () => {
-    if (!startDate || !endDate) return 0;
-    return countWorkDays(startDate, endDate);
-  };
+  const calendar = leaveCalendar(quota, user?.role === 'pj_bagian'
+    ? !!user.count_sunday_work : !!user?.count_sunday_in_leave);
+  const selectedDays = calendar.dates(startDate, endDate);
+  const calcDays = () => selectedDays.length;
 
   const getDateLimits = () => {
     const today = new Date();
@@ -661,21 +645,7 @@ export function ProfilePage({
     return { min: minStr, max: maxStr };
   };
 
-  const addWorkDaysProfile = (startStr: string, targetWorkDays: number): string => {
-    if (!startStr) return '';
-    const cur = new Date(startStr);
-    let workDays = cur.getDay() !== 0 ? 1 : 0;
-    while (workDays < targetWorkDays) {
-      cur.setDate(cur.getDate() + 1);
-      if (cur.getDay() !== 0) {
-        workDays++;
-      }
-    }
-    const year = cur.getFullYear();
-    const month = String(cur.getMonth() + 1).padStart(2, '0');
-    const day = String(cur.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
+  const addWorkDaysProfile = calendar.maxEnd;
 
   const getEndDateLimits = () => {
     if (!startDate) return { min: '', max: '' };
@@ -888,11 +858,10 @@ export function ProfilePage({
 
   const pending = requests.filter((r) => r.status === "pending").length;
   // Gunakan data kuota dari API (bukan hardcode)
-  const quotaTotal = quota?.quota ?? 12;
-  const usedCuti = quota?.used ?? 0; // approved only
+  const quotaTotal = quota?.quota ?? 0;
   const pendingCuti = quota?.pending ?? 0; // pending (belum diapprove)
   const remainingCuti = quota?.remaining ?? quotaTotal; // sisa yang bisa diajukan
-  const cutiPercentage = Math.round((remainingCuti / quotaTotal) * 100);
+  const cutiPercentage = quotaTotal > 0 ? Math.round((remainingCuti / quotaTotal) * 100) : 0;
 
   const infoPersonal = [
     { icon: User, label: "Nama Lengkap", value: user?.name ?? "" },
@@ -1066,7 +1035,7 @@ export function ProfilePage({
             <div className="relative z-10 mt-5 flex justify-center">
               <div className="bg-white/25 backdrop-blur-md rounded-xl px-6 py-2.5 text-center border border-white/30 shadow-md min-w-[160px]">
                 <p className="text-[15px] font-bold text-white drop-shadow-sm">
-                  {remainingCuti} hari
+                  {quota?.remaining ?? '—'} hari
                 </p>
                 <p className="text-[10px] text-white/90 font-medium drop-shadow-sm mt-0.5">
                   Sisa Cuti
@@ -1441,10 +1410,10 @@ export function ProfilePage({
             <div className="flex items-end gap-3 relative">
               <div>
                 <span className="text-4xl font-bold text-white">
-                  {quotaLoading ? "..." : remainingCuti}
+                  {quotaLoading ? "..." : quota?.remaining ?? '—'}
                 </span>
                 <span className="text-white/70 text-[14px] ml-1">
-                  / {quotaTotal} hari
+                  / {quota?.quota ?? '—'} hari
                 </span>
               </div>
               <div className="flex-1 mb-1.5">
@@ -1455,8 +1424,8 @@ export function ProfilePage({
                   />
                 </div>
                 <p className="text-[10px] text-white/60 mt-1">
-                  {usedCuti} hari disetujui
-                  {pendingCuti > 0 ? ` · ${pendingCuti} hari pending` : ""}
+                  {quota?.used ?? '—'} hari disetujui
+                  {pendingCuti > 0 ? ` · ${pendingCuti} hari menunggu` : ""}
                 </p>
               </div>
             </div>
@@ -1890,7 +1859,7 @@ export function ProfilePage({
               {startDate && endDate && (
                 <div
                   className={`flex items-center gap-2 rounded-xl px-3.5 py-2.5 border ${
-                    leaveType === "cuti" && calcDays() > remainingCuti
+                    leaveType === "cuti" && calendar.exceedsBalance(selectedDays)
                       ? "bg-red-50 border-red-200"
                       : leaveType === "cuti_khusus"
                         ? "bg-orange-50 border-orange-200"
@@ -1900,7 +1869,7 @@ export function ProfilePage({
                   <Calendar
                     size={14}
                     className={
-                      leaveType === "cuti" && calcDays() > remainingCuti
+                      leaveType === "cuti" && calendar.exceedsBalance(selectedDays)
                         ? "text-red-500"
                         : leaveType === "cuti_khusus"
                           ? "text-orange-600"
@@ -1909,15 +1878,16 @@ export function ProfilePage({
                   />
                   <p
                     className={`text-[12px] font-medium ${
-                      leaveType === "cuti" && calcDays() > remainingCuti
+                      leaveType === "cuti" && calendar.exceedsBalance(selectedDays)
                         ? "text-red-600"
                         : leaveType === "cuti_khusus"
                           ? "text-orange-700"
                           : "text-[#16A34A]"
                     }`}
                   >
-                    Durasi: <strong>{calcDays()} hari</strong>
-                    {leaveType === "cuti" && calcDays() > remainingCuti && (
+                    Durasi: <strong>{calcDays()} hari efektif</strong>
+                    {selectedDays.length > 0 && selectedDays.length <= 4 && <span> · {selectedDays.map(d => formatDate(d)).join(", ")}</span>}
+                    {leaveType === "cuti" && calendar.exceedsBalance(selectedDays) && (
                       <span className="ml-1 font-normal">
                         — Melebihi sisa kuota ({remainingCuti} hari)! Pengajuan
                         akan ditolak.

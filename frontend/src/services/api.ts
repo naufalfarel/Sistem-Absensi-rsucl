@@ -968,6 +968,7 @@ export interface LeaveRequest {
   pj_reviewer?: { name: string } | null;
   actual_end_date?: string | null;
   effective_end_date?: string | null;
+  effective_dates?: string[];
   shortened_reason?: string | null;
   shortened_at?: string | null;
   cancellation_reason?: string | null;
@@ -1007,6 +1008,10 @@ export interface LeaveQuota {
   used: number; // Hari cuti yang sudah DISETUJUI (approved)
   pending: number; // Hari cuti yang masih MENUNGGU persetujuan
   remaining: number; // Sisa hari yang masih BISA diajukan (quota - committed)
+  holiday_dates?: string[];
+  assigned_dates?: string[];
+  count_all_dates?: boolean;
+  period_end?: string;
   period_start: string; // Tanggal mulai periode berjalan (YYYY-MM-DD)
   period_label: string; // Label periode (contoh: "1 April 2026 – 31 Maret 2027")
 }

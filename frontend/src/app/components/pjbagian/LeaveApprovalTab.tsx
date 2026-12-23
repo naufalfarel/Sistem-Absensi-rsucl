@@ -1,3 +1,4 @@
+import { leaveRange } from '../../../utils/leaveCalendar';
 import { useState, useEffect } from 'react';
 import { CheckCircle2, XCircle, Clock, FileText, Paperclip, Printer, Search, X } from 'lucide-react';
 import { leaveApi, LeaveRequest } from '../../../services/api';
@@ -91,7 +92,7 @@ export function LeaveApprovalTab({ user, onUpdateCount }: LeaveApprovalTabProps)
         res = await leaveApi.reject(id, note);
       }
       if (res.success) {
-        setRequests(prev => prev.map(r => r.id === id ? res.data : r));
+        await loadRequests();
         if (onUpdateCount) onUpdateCount();
       }
     } catch (err: any) {
@@ -234,10 +235,10 @@ export function LeaveApprovalTab({ user, onUpdateCount }: LeaveApprovalTabProps)
                   </div>
                   <p className="text-[11px] text-gray-500 mb-1.5">{req.employee?.department || 'Karyawan'}</p>
                   {req.employee?.quota_info && (
-                    <div className="flex items-center gap-2 mb-1.5 px-2.5 py-1 bg-emerald-50/90 border border-emerald-200 rounded-xl text-[10px] font-semibold w-fit shadow-2xs">
-                      <span className="text-emerald-800">Akumulasi Cuti Disetujui: <strong>{req.employee.quota_info.used}</strong> / {req.employee.quota_info.quota} hari</span>
-                      <span className="text-emerald-300">•</span>
-                      <span className="text-emerald-700">Sisa Kuota: <strong>{req.employee.quota_info.remaining}</strong> hari</span>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1.5 px-2.5 py-1 bg-emerald-50/90 border border-emerald-200 rounded-xl text-[10px] font-semibold w-fit shadow-2xs">
+                      <span className="text-emerald-800">Disetujui <strong>{req.employee.quota_info.used}</strong> dari {req.employee.quota_info.quota} hari</span>
+                      <span>Menunggu <strong>{req.employee.quota_info.pending}</strong> hari</span>
+                      <span>Tersedia <strong>{req.employee.quota_info.remaining}</strong> hari</span>
                     </div>
                   )}
                   
@@ -245,7 +246,7 @@ export function LeaveApprovalTab({ user, onUpdateCount }: LeaveApprovalTabProps)
                     <div className="flex items-center gap-1">
                       <Clock size={11} className="text-gray-400" />
                       <span className="font-semibold">
-                        {formatDate(req.start_date)}{req.days > 1 ? ` – ${formatDate(req.end_date)}` : ''} ({req.days} hari)
+                        {leaveRange(req, formatDate)}
                       </span>
                     </div>
                     <div className="bg-gray-50/75 rounded-lg px-2.5 py-1.5 text-[11px] text-gray-600 mt-1 space-y-1">

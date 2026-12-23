@@ -503,17 +503,20 @@ export function LeaveFormPrintModal({
                 <span>Hak Cuti Dimiliki</span>
                 <span>:</span>
                 <span className="font-semibold">
-                  {request.employee?.quota_info?.quota ?? 12} Hari
+                  {request.employee?.quota_info?.quota ?? "—"} Hari
                 </span>
-                <span>Hak Cuti Diambil</span>
+                <span>Cuti Disetujui</span>
                 <span>:</span>
                 <span className="font-bold text-red-700">
-                  {request.days} Hari
+                  {request.employee?.quota_info?.used ?? "—"} Hari
                 </span>
-                <span>Sisa Cuti</span>
+                <span>Menunggu Persetujuan</span>
+                <span>:</span>
+                <span>{request.employee?.quota_info?.pending ?? "—"} Hari</span>
+                <span>Sisa Cuti Tersedia</span>
                 <span>:</span>
                 <span className="font-bold text-[#16A34A]">
-                  {request.employee?.quota_info?.remaining ?? Math.max(0, 12 - request.days)} Hari
+                  {request.employee?.quota_info?.remaining ?? "—"} Hari
                 </span>
                 <span>CATATAN</span>
                 <span>:</span>

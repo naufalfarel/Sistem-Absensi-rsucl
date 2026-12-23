@@ -1,3 +1,4 @@
+import { leaveCalendar } from '../../utils/leaveCalendar';
 import { useState, useEffect, useRef } from 'react';
 import {
   FileText, Plus, X, CheckCircle2, Clock, XCircle, AlertTriangle,
@@ -6,7 +7,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import logoImg from '../../imports/fa46c1c7-c01d-47c1-9cb0-9ab5874c3cfd_130x130.jpeg';
-import { leaveApi, LeaveRequest as ApiLeave, LeaveQuota, specialLeaveApi, departmentApi, DepartmentModel, holidayApi } from '../../services/api';
+import { leaveApi, LeaveRequest as ApiLeave, LeaveQuota, specialLeaveApi } from '../../services/api';
 import { MonthYearDeptFilter } from './ui/MonthYearDeptFilter';
 import { LeaveFormPrintModal } from './ui/LeaveFormPrintModal';
 
@@ -107,9 +108,10 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
   const [substitute4, setSubstitute4] = useState('');
   const [numSubstitutesSelect, setNumSubstitutesSelect] = useState(1);
   const [alamatCuti, setAlamatCuti] = useState('');
-  const [departments, setDepartments] = useState<DepartmentModel[]>([]);
-  const [holidayDates, setHolidayDates] = useState<Set<string>>(new Set());
-
+  const calendar = leaveCalendar(quota, user?.role === 'pj_bagian'
+    ? !!user.count_sunday_work : !!user?.count_sunday_in_leave);
+  const selectedDays = calendar.dates(startDate, endDate);
+  const calcDays = () => selectedDays.length;
   // Sync numSubstitutesSelect based on selected dates duration automatically
   useEffect(() => {
     const days = calcDays();
@@ -125,7 +127,7 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
       setSubstitute3('');
       setSubstitute4('');
     }
-  }, [startDate, endDate, holidayDates]);
+  }, [startDate, endDate, quota]);
 
   // Sync default form custom fields when user profile loads
   useEffect(() => {
@@ -135,65 +137,8 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
     }
   }, [user]);
 
-  const loadDepartments = async () => {
-    try {
-      const res = await departmentApi.list();
-      if (res.success) setDepartments(res.data);
-    } catch (err) {
-      console.error(err);
-    }
-  };
+  const addWorkDays = calendar.maxEnd;
 
-  const loadHolidays = async () => {
-    try {
-      const res = await holidayApi.list();
-      if (res.success) {
-        setHolidayDates(new Set((res.data || []).map(holiday => holiday.date.substring(0, 10))));
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const isCountSundayActive = (): boolean => {
-    if (user?.role === 'pj_bagian' && !user?.count_sunday_work) return false;
-    if (user?.count_sunday_work) return true;
-    if (user?.count_sunday_in_leave) return true;
-    const targetDeptName = (unitKerja || user?.department || '').trim().toLowerCase();
-    if (!targetDeptName) return false;
-    const found = departments.find(d => (d.name || '').trim().toLowerCase() === targetDeptName);
-    return found ? !!found.count_sunday_in_leave : false;
-  };
-
-  const dateKey = (date: Date): string => {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
-
-  const isExcludedLeaveDate = (date: Date, countSunday: boolean): boolean =>
-    !countSunday && (date.getDay() === 0 || holidayDates.has(dateKey(date)));
-
-  // Helper to add N work days (respecting unit count_sunday_in_leave rule)
-  const addWorkDays = (startStr: string, targetWorkDays: number): string => {
-    if (!startStr) return '';
-    const cur = new Date(startStr);
-    const countSunday = isCountSundayActive();
-    let workDays = isExcludedLeaveDate(cur, countSunday) ? 0 : 1;
-    while (workDays < targetWorkDays) {
-      cur.setDate(cur.getDate() + 1);
-      if (!isExcludedLeaveDate(cur, countSunday)) {
-        workDays++;
-      }
-    }
-    const year = cur.getFullYear();
-    const month = String(cur.getMonth() + 1).padStart(2, '0');
-    const day = String(cur.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
-
-  // Helper to get max selectable end date based on type (counting only work days, excluding Sundays)
   const getMaxEndDate = (): string | undefined => {
     if (!startDate) return undefined;
     
@@ -251,11 +196,10 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
   const [filterYear, setFilterYear]     = useState<number>(new Date().getFullYear());
 
   // ── Derived Quota ─────────────────────────────────────────────────────
-  const quotaTotal     = quota?.quota ?? 12;
-  const usedCuti       = quota?.used ?? 0;
+  const quotaTotal     = quota?.quota ?? 0;
   const pendingCuti    = quota?.pending ?? 0;
   const remainingCuti  = quota?.remaining ?? quotaTotal;
-  const cutiPercentage = Math.round((remainingCuti / quotaTotal) * 100);
+  const cutiPercentage = quotaTotal > 0 ? Math.round((remainingCuti / quotaTotal) * 100) : 0;
   const pendingCount   = requests.filter(r => r.status === 'pending').length;
 
   // ── Load Data ─────────────────────────────────────────────────────────
@@ -295,8 +239,6 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
   useEffect(() => {
     loadAll();
     loadCategories();
-    loadDepartments();
-    loadHolidays();
   }, []);
 
   const [attachmentError, setAttachmentError] = useState('');
@@ -337,81 +279,17 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
     setAttachmentError('');
   };
 
-  // Helper to count work days (respecting unit count_sunday_in_leave rule)
-  const countWorkDays = (startStr: string, endStr: string): number => {
-    if (!startStr || !endStr) return 0;
-    const start = new Date(startStr);
-    const end   = new Date(endStr);
-    if (start > end) return 0;
+  const monthPrefix = (year: number, month: number) => String(year) + '-' + String(month).padStart(2, '0');
+  const calcNewDaysInMonth = (year: number, month: number) =>
+    selectedDays.filter(d => d.startsWith(monthPrefix(year, month))).length;
 
-    const countSunday = isCountSundayActive();
-
-    let count = 0;
-    const cur = new Date(start);
-    while (cur <= end) {
-      if (!isExcludedLeaveDate(cur, countSunday)) {
-        count++;
-      }
-      cur.setDate(cur.getDate() + 1);
-    }
-    return count;
-  };
-
-  // ── Calc Days ─────────────────────────────────────────────────────────
-  const calcDays = () => {
-    if (!startDate || !endDate) return 0;
-    return countWorkDays(startDate, endDate);
-  };
-
-  /**
-   * Hitung berapa hari kerja pengajuan baru (startDate..endDate) jatuh di bulan Y-M.
-   */
-  const calcNewDaysInMonth = (year: number, month: number): number => {
-    if (!startDate || !endDate) return 0;
-    const mStart = new Date(year, month - 1, 1);
-    const mEnd   = new Date(year, month, 0); // last day of month
-    const rStart = new Date(startDate);
-    const rEnd   = new Date(endDate);
-    const overlapStart = rStart > mStart ? rStart : mStart;
-    const overlapEnd   = rEnd < mEnd   ? rEnd   : mEnd;
-    if (overlapStart > overlapEnd) return 0;
-
-    const countSunday = isCountSundayActive();
-
-    let count = 0;
-    const cur = new Date(overlapStart);
-    while (cur <= overlapEnd) {
-      if (!isExcludedLeaveDate(cur, countSunday)) count++;
-      cur.setDate(cur.getDate() + 1);
-    }
-    return count;
-  };
-
-  /**
-   * Hitung total hari cuti (approved+pending) dari `requests` yang jatuh di bulan Y-M.
-   * Tidak menghitung request sementara (hanya dari data server yang sudah ada).
-   */
-  const existingCutiDaysInMonth = (year: number, month: number): number => {
-    const countSunday = isCountSundayActive();
+  const existingCutiDaysInMonth = (year: number, month: number) => {
+    const prefix = monthPrefix(year, month);
     return requests
       .filter(r => r.type === 'cuti' && (r.status === 'approved' || r.status === 'pending'))
       .reduce((total, r) => {
-        if (!r.start_date || !r.end_date) return total;
-        const mStart = new Date(year, month - 1, 1);
-        const mEnd   = new Date(year, month, 0);
-        const rStart = new Date(r.start_date);
-        const rEnd   = new Date(r.end_date);
-        const oStart = rStart > mStart ? rStart : mStart;
-        const oEnd   = rEnd < mEnd   ? rEnd   : mEnd;
-        if (oStart > oEnd) return total;
-
-        let count = 0;
-        const cur = new Date(oStart);
-        while (cur <= oEnd) {
-          if (!isExcludedLeaveDate(cur, countSunday)) count++;
-          cur.setDate(cur.getDate() + 1);
-        }
-        return total + count;
+        const dates = r.effective_dates ?? calendar.dates(r.start_date, r.actual_end_date || r.end_date);
+        return total + dates.filter(d => d.startsWith(prefix)).length;
       }, 0);
   };
 
@@ -422,8 +300,8 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
   const getMonthsCovered = (): { year: number; month: number }[] => {
     if (!startDate || !endDate) return [];
     const result: { year: number; month: number }[] = [];
-    const s = new Date(startDate);
-    const e = new Date(endDate);
+    const s = new Date(startDate + "T00:00:00");
+    const e = new Date(endDate + "T00:00:00");
     const cursor = new Date(s.getFullYear(), s.getMonth(), 1);
     const endMonth = new Date(e.getFullYear(), e.getMonth(), 1);
     while (cursor <= endMonth) {
@@ -740,15 +618,15 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
             </div>
             <div className="flex items-end gap-3">
               <div>
-                <span className="text-[30px] font-bold text-white">{quotaLoading ? '...' : remainingCuti}</span>
-                <span className="text-white/70 text-[13px] ml-1">/ {quotaTotal} hari</span>
+                <span className="text-[30px] font-bold text-white">{quotaLoading ? '...' : quota?.remaining ?? '—'}</span>
+                <span className="text-white/70 text-[13px] ml-1">/ {quota?.quota ?? '—'} hari</span>
               </div>
               <div className="flex-1 mb-1.5">
                 <div className="bg-white/20 rounded-full h-2 overflow-hidden">
                   <div className="h-2 rounded-full bg-white transition-all" style={{ width: `${cutiPercentage}%` }} />
                 </div>
                 <p className="text-[10px] text-white/55 mt-1">
-                  {usedCuti} hari disetujui{pendingCuti > 0 ? ` · ${pendingCuti} hari pending` : ''}
+                  {quota?.used ?? '—'} hari disetujui{pendingCuti > 0 ? ` · ${pendingCuti} hari menunggu` : ''}
                 </p>
               </div>
             </div>
@@ -1016,7 +894,7 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
               {/* Duration Preview */}
               {startDate && endDate && (
                 <div className={`flex flex-col gap-1.5 rounded-xl px-3.5 py-2.5 border ${
-                  (leaveType === 'cuti' && (calcDays() > remainingCuti || calcDays() > 4 || !!checkMonthlyLimit()))
+                  (leaveType === 'cuti' && (calendar.exceedsBalance(selectedDays) || calcDays() > 4 || !!checkMonthlyLimit()))
                     ? 'bg-red-50 border-red-200'
                     : leaveType === 'cuti_khusus'
                       ? 'bg-orange-50 border-orange-200'
@@ -1024,21 +902,21 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
                 }`}>
                   <div className="flex items-center gap-2.5">
                     <Calendar size={14} className={
-                      (leaveType === 'cuti' && (calcDays() > remainingCuti || calcDays() > 4 || !!checkMonthlyLimit()))
+                      (leaveType === 'cuti' && (calendar.exceedsBalance(selectedDays) || calcDays() > 4 || !!checkMonthlyLimit()))
                         ? 'text-red-500'
                         : leaveType === 'cuti_khusus'
                           ? 'text-orange-600'
                           : 'text-[#16A34A]'
                     } />
                     <p className={`text-[12px] font-medium ${
-                      (leaveType === 'cuti' && (calcDays() > remainingCuti || calcDays() > 4 || !!checkMonthlyLimit()))
+                      (leaveType === 'cuti' && (calendar.exceedsBalance(selectedDays) || calcDays() > 4 || !!checkMonthlyLimit()))
                         ? 'text-red-600'
                         : leaveType === 'cuti_khusus'
                           ? 'text-orange-700'
                           : 'text-[#16A34A]'
                     }`}>
                       Durasi: <strong>{calcDays()} hari</strong>
-                      {leaveType === 'cuti' && calcDays() > remainingCuti && (
+                      {leaveType === 'cuti' && calendar.exceedsBalance(selectedDays) && (
                         <span className="ml-1 font-normal"> — Melebihi sisa kuota ({remainingCuti} hari)! Pengajuan mungkin ditolak.</span>
                       )}
                       {leaveType === 'cuti' && calcDays() > 4 && (
@@ -1049,13 +927,16 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
                       )}
                     </p>
                   </div>
-                  {isCountSundayActive() ? (
+                  {selectedDays.length > 0 && selectedDays.length <= 4 && (
+                    <p className="text-xs">Tanggal efektif {selectedDays.map(d => formatDate(d)).join(', ')}</p>
+                  )}
+                  {calendar.countAll ? (
                     <p className="text-[10.5px] text-amber-800 font-medium">
                       Hari Minggu <strong>tetap dihitung hari cuti</strong> karena Unit Kerja <strong>{unitKerja || user?.department || 'Anda'}</strong> beroperasi 24 jam / shift.
                     </p>
                   ) : (
                     <p className="text-[10.5px] text-gray-500 font-medium">
-                      Hari Minggu dan tanggal merah <strong>dikecualikan</strong> dari perhitungan cuti (kalender kerja office).
+                      Hari Minggu dan tanggal di Kalender Libur RSUCL tidak dihitung, kecuali jika Anda ditugaskan masuk.
                     </p>
                   )}
                   {/* Monthly limit warning */}
@@ -1375,6 +1256,9 @@ export function LeaveRequestPage({ onBack }: LeaveRequestPageProps) {
                       </div>
                     </div>
 
+                    {req.effective_dates && req.effective_dates.length <= 4 && (
+                      <p className="mb-2 text-xs text-gray-600">{req.days} hari efektif · {req.effective_dates.map(d => formatDate(d)).join(', ') || 'Tidak ada hari kerja'}</p>
+                    )}
                     {req.actual_end_date && (
                       <div className="bg-amber-50 border border-amber-100 rounded-xl px-3 py-2 mb-3 text-[11px] text-amber-800">
                         <span className="font-semibold">Masa cuti diperpendek admin:</span> selesai {formatDate(req.actual_end_date)} (semula {formatDate(req.end_date)}).

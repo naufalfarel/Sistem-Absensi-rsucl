@@ -26,6 +26,101 @@ class LeaveQuotaMonitorTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_calendar_correction_removes_only_the_unused_old_seed_entry(): void
+    {
+        $migration = require database_path('migrations/2026_12_23_100000_correct_rsucl_december_holiday.php');
+        Holiday::create(['name' => 'Cuti Bersama Hari Raya Natal', 'date' => '2026-12-24']);
+        Holiday::create(['name' => 'Cuti Bersama Natal', 'date' => '2026-12-25']);
+        $migration->up();
+        $this->assertSame(['2026-12-24', '2026-12-26'], LeaveQuotaHelper::effectiveDates('2026-12-24', '2026-12-26'));
+
+        $manual = Holiday::create(['name' => 'Libur khusus RSUCL', 'date' => '2026-12-24']);
+        $migration->up();
+        $this->assertModelExists($manual);
+    }
+
+    public function test_seed_and_sync_keep_only_december_25_as_a_holiday_in_the_requested_range(): void
+    {
+        $this->seed(\Database\Seeders\HolidaySeeder::class);
+        $dates = fn () => LeaveQuotaHelper::effectiveDates('2026-12-24', '2026-12-26');
+        $this->assertSame(['2026-12-24', '2026-12-26'], $dates());
+
+        \Illuminate\Support\Facades\Http::fake(['*' => \Illuminate\Support\Facades\Http::response([
+            '2026-12-24' => ['holiday' => true, 'summary' => ['Cuti Bersama Hari Raya Natal']],
+            '2026-12-25' => ['holiday' => true, 'summary' => ['Cuti Bersama Natal']],
+            '2026-12-26' => ['holiday' => true, 'summary' => ['Libur']],
+        ])]);
+        \App\Support\HolidaySyncer::sync(2026);
+        $this->assertSame(['2026-12-24', '2026-12-26'], $dates());
+    }
+
+    public function test_december_leave_dates_and_balances_before_and_after_approval(): void
+    {
+        Carbon::setTestNow('2026-12-22 09:00:00');
+        $employee = Employee::create([
+            'user_id' => User::factory()->create(['role' => 'employee'])->id,
+            'nik_ktp' => 'TEST-DEC-01', 'status' => 'active',
+        ]);
+        $holiday = Holiday::create(['name' => 'Cuti Bersama Natal', 'date' => '2026-12-25']);
+        $create = fn ($start, $end, $status, $type = 'cuti') => LeaveRequest::create([
+            'employee_id' => $employee->id, 'type' => $type, 'status' => $status,
+            'start_date' => $start, 'end_date' => $end, 'reason' => 'Uji',
+        ]);
+        $leave = $create('2026-12-24', '2026-12-26', 'pending');
+        $create('2026-11-26', '2026-11-30', 'approved');
+        $create('2026-12-07', '2026-12-09', 'approved', 'sakit');
+        $create('2027-04-05', '2027-04-06', 'pending');
+
+        Sanctum::actingAs($employee->user);
+        $this->getJson('/api/leave-requests/quota')->assertOk()
+            ->assertJsonPath('data.used', 4)->assertJsonPath('data.pending', 2)
+            ->assertJsonPath('data.remaining', 6)->assertJsonPath('data.holiday_dates', ['2026-12-25']);
+
+        Sanctum::actingAs(User::factory()->create(['role' => 'admin']));
+        $list = $this->getJson('/api/leave-requests')->assertOk()->json('data');
+        $row = collect($list)->firstWhere('id', $leave->id);
+        $this->assertSame(['2026-12-24', '2026-12-26'], $row['effective_dates']);
+        $this->assertSame(6, $row['employee']['quota_info']['remaining']);
+        $this->putJson("/api/leave-requests/{$leave->id}/approve")->assertOk()
+            ->assertJsonPath('data.employee.quota_info.used', 6)
+            ->assertJsonPath('data.employee.quota_info.pending', 0)
+            ->assertJsonPath('data.employee.quota_info.remaining', 6);
+        $this->assertSame(['2026-12-24', '2026-12-26'], \App\Models\Attendance::orderBy('date')
+            ->get()->map(fn ($r) => Carbon::parse($r->date)->toDateString())->all());
+
+        $edit = "/api/leave-requests/{$leave->id}/edit-admin";
+        $this->putJson($edit, ['type' => 'cuti', 'start_date' => '2026-12-24', 'end_date' => '2026-12-24'])
+            ->assertOk()->assertJsonPath('data.employee.quota_info.remaining', 7);
+        $this->assertSame(1, \App\Models\Attendance::count());
+        $this->putJson($edit, ['type' => 'cuti', 'start_date' => '2026-12-24', 'end_date' => '2026-12-26'])
+            ->assertOk()->assertJsonPath('data.employee.quota_info.remaining', 6);
+        $this->assertSame(2, \App\Models\Attendance::count());
+
+        $holiday->holidayWorkAssignments()->create(['employee_id' => $employee->id]);
+        $this->assertSame(3, $leave->fresh()->days);
+        $this->assertSame(7, LeaveQuotaHelper::bulkQuotaInfo(collect([$employee]), now())[$employee->id]['used']);
+    }
+
+    public function test_shortened_leave_and_annual_reset_limit_both_monthly_and_annual_totals(): void
+    {
+        Setting::set('leave_reset_month', '1');
+        $employee = Employee::create([
+            'user_id' => User::factory()->create(['role' => 'employee'])->id,
+            'nik_ktp' => 'TEST-DEC-02', 'status' => 'active', 'custom_leave_quota' => 2,
+        ]);
+        LeaveRequest::create([
+            'employee_id' => $employee->id, 'type' => 'cuti', 'status' => 'approved',
+            'start_date' => '2026-12-31', 'end_date' => '2027-01-05',
+            'actual_end_date' => '2027-01-01', 'reason' => 'Uji',
+        ]);
+        foreach (['2026-12-31', '2027-01-01'] as $day) {
+            $date = Carbon::parse($day);
+            $this->assertSame(1, LeaveQuotaHelper::committedDaysInMonth($employee, $date->year, $date->month));
+            $this->assertSame(1, LeaveQuotaHelper::remainingDays($employee, $date));
+            $this->assertSame(1, LeaveQuotaHelper::bulkQuotaInfo(collect([$employee]), $date)[$employee->id]['remaining']);
+        }
+    }
+
     public function test_admin_can_monitor_leave_quotas_for_employees_and_pj_across_departments(): void
     {
         Carbon::setTestNow(Carbon::parse('2026-06-15 09:00:00', 'Asia/Jakarta'));

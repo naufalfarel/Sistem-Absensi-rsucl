@@ -27,8 +27,8 @@ use Illuminate\Support\Collection;
  * diubah di sini jika diinginkan di kemudian hari.
  *
  * ## Jenis Cuti & Kuota
- * HANYA tipe 'cuti' (cuti tahunan) yang dibatasi kuota.
- * Tipe 'izin' dan 'sakit' TIDAK ADA BATAS kuota (by design).
+ * Tipe 'cuti' dan 'izin' diperhitungkan dalam kuota tahunan.
+ * Sakit dan cuti khusus dicatat terpisah.
  *
  * ## Konfigurasi (dapat diubah admin via UI Settings)
  * - leave_reset_month       : Bulan reset (1-12, default: 4 = April)
@@ -59,22 +59,19 @@ class LeaveQuotaHelper
         $month = (int) Setting::get('leave_reset_month', '1');
         $day   = (int) Setting::get('leave_reset_day', '1');
 
-        // Normalisasi: pastikan hari valid untuk bulan tersebut
-        $daysInMonth = Carbon::create($now->year, $month, 1)->daysInMonth;
-        $day = min($day, $daysInMonth);
+        $reset = self::resetDate($now->year, $month, $day);
+        return $now->gte($reset) ? $reset : self::resetDate($now->year - 1, $month, $day);
+    }
 
-        // Tanggal reset tahun ini
-        $resetThisYear = Carbon::create($now->year, $month, $day, 0, 0, 0);
+    private static function resetDate(int $year, int $month, int $day): Carbon
+    {
+        $date = Carbon::createMidnightDate($year, $month, 1);
+        return $date->day(min($day, $date->daysInMonth));
+    }
 
-        if ($now->gte($resetThisYear)) {
-            // Tanggal reset sudah lewat tahun ini → periode dimulai tahun ini
-            return $resetThisYear;
-        } else {
-            // Tanggal reset belum tiba tahun ini → periode dimulai tahun lalu
-            $daysInMonthLastYear = Carbon::create($now->year - 1, $month, 1)->daysInMonth;
-            $dayLastYear = min($day, $daysInMonthLastYear);
-            return Carbon::create($now->year - 1, $month, $dayLastYear, 0, 0, 0);
-        }
+    public static function nextReset(Carbon $periodStart): Carbon
+    {
+        return self::resetDate($periodStart->year + 1, $periodStart->month, (int) Setting::get('leave_reset_day', '1'));
     }
 
     /**
@@ -89,7 +86,7 @@ class LeaveQuotaHelper
      */
     public static function usedDays(Employee $employee, Carbon $now): int
     {
-        return self::countDays($employee, $now, ['approved']);
+        return self::quotaInfo($employee, $now)['used'];
     }
 
     /**
@@ -109,7 +106,8 @@ class LeaveQuotaHelper
      */
     public static function committedDays(Employee $employee, Carbon $now, ?int $excludeId = null): int
     {
-        return self::countDays($employee, $now, ['pending', 'approved'], $excludeId);
+        $info = self::bulkQuotaInfo(collect([$employee]), $now, excludeId: $excludeId)[$employee->id];
+        return $info['used'] + $info['pending'];
     }
 
     /**
@@ -156,21 +154,9 @@ class LeaveQuotaHelper
      */
     public static function quotaInfo(Employee $employee, Carbon $now): array
     {
-        $quota       = self::quotaDays($employee);
-        $used        = self::usedDays($employee, $now);
-        $committed   = self::committedDays($employee, $now);
-        $pending     = max(0, $committed - $used);
-        $remaining   = max(0, $quota - $committed);
-        $periodStart = self::currentPeriodStart($now);
-
-        return [
-            'quota'        => $quota,
-            'used'         => $used,        // approved saja (untuk tampilan)
-            'pending'      => $pending,     // pending (belum diapprove)
-            'remaining'    => $remaining,   // sisa yang masih bisa diajukan
-            'period_start' => $periodStart->toDateString(),
-            'period_label' => $periodStart->locale('id')->isoFormat('D MMMM YYYY') . ' – ' . $periodStart->copy()->addYear()->subDay()->locale('id')->isoFormat('D MMMM YYYY'),
-        ];
+        $info = self::bulkQuotaInfo(collect([$employee]), $now)[$employee->id];
+        unset($info['sakit_days'], $info['cuti_khusus_days']);
+        return $info;
     }
 
     /**
@@ -181,7 +167,7 @@ class LeaveQuotaHelper
      * @param  Collection<int, Employee>  $employees
      * @return array<int, array<string, mixed>> Terindeks berdasarkan employee->id
      */
-    public static function bulkQuotaInfo(Collection $employees, Carbon $now): array
+    public static function bulkQuotaInfo(Collection $employees, Carbon $now, ?array $calendar = null, ?int $excludeId = null): array
     {
         if ($employees->isEmpty()) {
             return [];
@@ -189,28 +175,20 @@ class LeaveQuotaHelper
 
         $periodStart = self::currentPeriodStart($now);
         $periodStartStr = $periodStart->toDateString();
+        $periodEnd = self::nextReset($periodStart)->subDay();
         $periodLabel = $periodStart->copy()->locale('id')->isoFormat('D MMMM YYYY')
             . ' – '
-            . $periodStart->copy()->addYear()->subDay()->locale('id')->isoFormat('D MMMM YYYY');
+            . $periodEnd->copy()->locale('id')->isoFormat('D MMMM YYYY');
         $defaultQuota = (int) Setting::get('annual_leave_quota_days', '12');
 
-        $holidayDates = Holiday::pluck('date')
-            ->filter()
-            ->map(fn ($d) => Carbon::parse($d)->toDateString())
-            ->flip()
-            ->all();
-
-        $departments = Department::get(['id', 'name', 'count_sunday_in_leave']);
-        $deptSundayById = [];
-        $deptSundayByName = [];
-        foreach ($departments as $dept) {
-            $deptSundayById[$dept->id] = (bool) $dept->count_sunday_in_leave;
-            $deptSundayByName[$dept->name] = (bool) $dept->count_sunday_in_leave;
-        }
+        $holidayDates = $calendar ?? self::holidayCalendar($employees->pluck('id')->all());
+        $deptSundayByName = Department::pluck('count_sunday_in_leave', 'name')->all();
 
         $employeeIds = $employees->pluck('id')->all();
         $leaveRequestsByEmp = LeaveRequest::whereIn('employee_id', $employeeIds)
             ->whereIn('type', ['cuti', 'izin', 'sakit', 'cuti_khusus'])
+            ->whereDate('start_date', '<=', $periodEnd)
+            ->when($excludeId !== null, fn ($q) => $q->where('id', '!=', $excludeId))
             ->whereIn('status', ['pending', 'approved'])
             ->where(function ($q) use ($periodStartStr) {
                 $q->where('end_date', '>=', $periodStartStr)
@@ -219,46 +197,11 @@ class LeaveQuotaHelper
             ->get()
             ->groupBy('employee_id');
 
-        $countDaysWithCache = function (
-            Carbon $start,
-            Carbon $end,
-            bool $isPj,
-            bool $pjCountSundayWork,
-            ?int $deptId,
-            ?string $unitKerja
-        ) use ($holidayDates, $deptSundayById, $deptSundayByName): int {
-            if ($start->gt($end)) {
-                return 0;
-            }
-
-            if ($isPj) {
-                $countSunday = $pjCountSundayWork;
-            } else {
-                $countSunday = $deptId !== null
-                    ? ($deptSundayById[$deptId] ?? false)
-                    : ($unitKerja ? ($deptSundayByName[$unitKerja] ?? false) : false);
-            }
-
-            $days = 0;
-            for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
-                if (! $countSunday && ($date->isSunday() || isset($holidayDates[$date->toDateString()]))) {
-                    continue;
-                }
-                $days++;
-            }
-
-            return $days;
-        };
-
         $results = [];
         foreach ($employees as $emp) {
             $quota = $emp->custom_leave_quota !== null
                 ? (int) $emp->custom_leave_quota
                 : $defaultQuota;
-
-            $user = $emp->user;
-            $isPj = $user ? $user->isPjBagian() : false;
-            $pjCountSunday = $user ? (bool) $user->count_sunday_work : false;
 
             $used = 0;
             $pending = 0;
@@ -270,14 +213,10 @@ class LeaveQuotaHelper
                 $effectiveStart = $lrStart->gte($periodStart) ? $lrStart : $periodStart->copy();
                 $effectiveEnd = Carbon::parse($lr->effective_end_date ?? $lr->end_date);
 
-                $days = $countDaysWithCache(
-                    $effectiveStart,
-                    $effectiveEnd,
-                    $isPj,
-                    $pjCountSunday,
-                    $emp->department_id,
-                    $lr->unit_kerja
-                );
+                $days = count(self::effectiveDates(
+                    $effectiveStart, $effectiveEnd->min($periodEnd), $emp, $lr->unit_kerja,
+                    $holidayDates, $deptSundayByName
+                ));
 
                 if (in_array($lr->type, ['cuti', 'izin'], true)) {
                     if ($lr->status === 'approved') {
@@ -301,6 +240,7 @@ class LeaveQuotaHelper
                 'pending' => $pending,
                 'remaining' => $remaining,
                 'period_start' => $periodStartStr,
+                'period_end' => $periodEnd->toDateString(),
                 'period_label' => $periodLabel,
                 'sakit_days' => $sakitDays,
                 'cuti_khusus_days' => $cutiKhususDays,
@@ -308,53 +248,6 @@ class LeaveQuotaHelper
         }
 
         return $results;
-    }
-
-    // ── Private Helper ────────────────────────────────────────────────────────
-
-    /**
-     * Menghitung total hari cuti dalam periode berjalan berdasarkan status tertentu.
-     *
-     * @param Employee $employee
-     * @param Carbon   $now
-     * @param array    $statuses Status yang dihitung (misal: ['approved'] atau ['pending','approved'])
-     * @param int|null $excludeId ID yang dikecualikan dari perhitungan
-     * @return int
-     */
-    private static function countDays(Employee $employee, Carbon $now, array $statuses, ?int $excludeId = null): int
-    {
-        $periodStart = self::currentPeriodStart($now);
-
-        // PERHATIAN: Menghitung pengajuan tipe 'cuti' dan 'izin' dalam periode berjalan.
-        $query = $employee->leaveRequests()
-            ->with(['employee', 'employee.department'])
-            ->whereIn('type', ['cuti', 'izin'])
-            ->whereIn('status', $statuses)
-            ->where(function($q) use ($periodStart) {
-                $q->where('end_date', '>=', $periodStart->toDateString())
-                  ->orWhere('actual_end_date', '>=', $periodStart->toDateString());
-            });
-
-        if ($excludeId !== null) {
-            $query->where('id', '!=', $excludeId);
-        }
-
-        $leaveRequests = $query->get();
-
-        $total = 0;
-        foreach ($leaveRequests as $lr) {
-            $lrStart = Carbon::parse($lr->start_date);
-            if ($lrStart->gte($periodStart)) {
-                $total += $lr->days;
-            } else {
-                // Cuti yang dimulai sebelum periodStart tapi berakhir di dalam/setelah periodStart
-                $effectiveStart = $periodStart->copy();
-                $effectiveEnd   = Carbon::parse($lr->effective_end_date);
-                $total += self::countLeaveDays($effectiveStart, $effectiveEnd, $employee, $lr->unit_kerja);
-            }
-        }
-
-        return $total;
     }
 
     /**
@@ -369,43 +262,83 @@ class LeaveQuotaHelper
      */
     public static function countLeaveDays($startDate, $endDate, ?Employee $employee = null, ?string $unitKerja = null): int
     {
-        if (!$startDate || !$endDate) return 0;
-        $start = Carbon::parse($startDate);
-        $end   = Carbon::parse($endDate);
-        if ($start->gt($end)) return 0;
-
-        $days = 0;
-        for ($date = $start->copy(); $date->lte($end); $date->addDay()) {
-            if (!self::isExcludedLeaveDate($date, $employee, $unitKerja)) {
-                $days++;
-            }
-        }
-        return $days;
+        return count(self::effectiveDates($startDate, $endDate, $employee, $unitKerja));
     }
 
-    /**
-     * Kalender office mengecualikan Minggu dan tanggal merah dari hari cuti.
-     * PJ Bagian selalu mengikuti kalender office walaupun unit asalnya 24 jam.
-     */
+    /** Tanggal mengikuti Kalender Libur RSUCL, terlepas dari nama acara. */
+    public static function holidayCalendar(array $employeeIds): array
+    {
+        $calendar = ['holidays' => [], 'assigned' => []];
+        $holidays = Holiday::with(['holidayWorkAssignments' => fn ($q) => $q->whereIn('employee_id', $employeeIds)])
+            ->get(['id', 'date']);
+        foreach ($holidays as $holiday) {
+            $date = $holiday->date->toDateString();
+            $calendar['holidays'][$date] = true;
+            foreach ($holiday->holidayWorkAssignments as $assignment) {
+                $calendar['assigned'][$assignment->employee_id][$date] = true;
+            }
+        }
+        return $calendar;
+    }
+
+    public static function personalCalendar(Employee $employee): array
+    {
+        $calendar = self::holidayCalendar([$employee->id]);
+        return [
+            'count_all_dates' => $employee->shouldCountSundayInLeave(),
+            'holiday_dates' => array_keys($calendar['holidays']),
+            'assigned_dates' => array_keys($calendar['assigned'][$employee->id] ?? []),
+        ];
+    }
+
+    /** Tanggal efektif inklusif. Kalender dapat dimuat sekali untuk seluruh pegawai. */
+    public static function effectiveDates($startDate, $endDate, ?Employee $employee = null,
+        ?string $unitKerja = null, ?array $holidays = null, ?array $departments = null): array
+    {
+        if (!$startDate || !$endDate) return [];
+        $start = Carbon::parse($startDate)->startOfDay();
+        $end = Carbon::parse($endDate)->startOfDay();
+        if ($start->gt($end)) return [];
+
+        $countAll = $employee?->shouldCountSundayInLeave() ?? false;
+        if (!$employee?->department_id && !$employee?->user?->isPjBagian() && $unitKerja) {
+            $departments ??= Department::pluck('count_sunday_in_leave', 'name')->all();
+            $countAll = (bool) ($departments[$unitKerja] ?? false);
+        }
+        $holidays ??= self::holidayCalendar($employee ? [$employee->id] : []);
+        $assigned = $holidays['assigned'][$employee?->id] ?? [];
+        $dates = [];
+        for ($day = $start; $day->lte($end); $day->addDay()) {
+            $key = $day->toDateString();
+            if ($countAll || isset($assigned[$key]) || (!$day->isSunday() && !isset($holidays['holidays'][$key]))) {
+                $dates[] = $key;
+            }
+        }
+        return $dates;
+    }
+
+    /** Periksa setiap periode secara terpisah untuk pengajuan lintas tanggal reset. */
+    public static function quotaError(Employee $employee, Carbon $start, Carbon $end,
+        ?string $unitKerja = null, bool $approval = false): ?string
+    {
+        for ($cursor = $start->copy(); $cursor->lte($end); $cursor = $reset) {
+            $period = self::currentPeriodStart($cursor);
+            $reset = self::nextReset($period);
+            $days = self::countLeaveDays($cursor, $end->min($reset->copy()->subDay()), $employee, $unitKerja);
+            if (!$days) continue;
+            $remaining = $approval
+                ? max(0, self::quotaDays($employee) - self::usedDays($employee, $period))
+                : self::remainingDays($employee, $period);
+            if ($days > $remaining) {
+                return "Sisa kuota cuti periode mulai {$period->format('d/m/Y')} hanya {$remaining} hari. Pengajuan membutuhkan {$days} hari pada periode ini.";
+            }
+        }
+        return null;
+    }
+
     public static function isExcludedLeaveDate(Carbon $date, ?Employee $employee = null, ?string $unitKerja = null): bool
     {
-        $countSunday = $employee?->shouldCountSundayInLeave() ?? false;
-
-        // Fallback nama unit hanya dipakai untuk data lama tanpa relasi departemen.
-        if (!$countSunday && (!$employee || !$employee->department_id) && $unitKerja) {
-            $dept = \App\Models\Department::where('name', $unitKerja)->first();
-            $countSunday = (bool) ($dept?->count_sunday_in_leave);
-        }
-
-        if ($countSunday) {
-            return false;
-        }
-
-        if ($date->isSunday()) {
-            return true;
-        }
-
-        return \App\Models\Holiday::whereDate('date', $date->toDateString())->exists();
+        return self::effectiveDates($date, $date, $employee, $unitKerja) === [];
     }
 
     /**
@@ -431,8 +364,8 @@ class LeaveQuotaHelper
             ->where('type', 'cuti')
             ->whereIn('status', ['pending', 'approved'])
             // Hanya ambil request yang rentangnya menyentuh bulan ini
-            ->where('start_date', '<=', $monthEnd)
-            ->where('end_date',   '>=', $monthStart);
+            ->whereDate('start_date', '<=', $monthEnd)
+            ->whereDate('end_date', '>=', $monthStart);
 
         if ($excludeId !== null) {
             $query->where('id', '!=', $excludeId);
@@ -444,7 +377,7 @@ class LeaveQuotaHelper
         foreach ($leaveRequests as $lr) {
             // Hitung overlap antara rentang leave request dengan bulan ini
             $lrStart     = Carbon::parse(max($lr->start_date->toDateString(), $monthStart));
-            $lrEnd       = Carbon::parse(min($lr->end_date->toDateString(),   $monthEnd));
+            $lrEnd       = Carbon::parse(min($lr->effective_end_date->toDateString(), $monthEnd));
             $daysInMonth = self::countLeaveDays($lrStart, $lrEnd, $employee, $lr->unit_kerja);
             $total += max(0, $daysInMonth);
         }
