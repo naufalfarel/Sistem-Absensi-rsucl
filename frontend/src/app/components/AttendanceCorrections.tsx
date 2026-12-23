@@ -1,36 +1,51 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Camera, Check, ChevronDown, Clock3, Download, RefreshCw, Search, Send, X } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Camera, Check, ChevronDown, Clock3, Download, RefreshCw, Search, X } from 'lucide-react';
 import { corrections, type Correction, type Preview, type ShiftInfo } from '../../services/corrections';
 
-const field = 'block w-full min-w-0 max-w-full mt-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-base sm:text-sm text-gray-900 disabled:bg-gray-100 disabled:text-gray-500 focus:ring-2 focus:ring-green-200';
-const primary = 'inline-flex justify-center items-center gap-2 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-xl px-4 min-h-11 disabled:opacity-50';
-const panel = 'min-w-0 rounded-2xl bg-white border border-gray-200 p-4 sm:p-5 shadow-sm';
+const field = 'block w-full min-w-0 max-w-full min-h-11 mt-1.5 rounded-lg border border-[#cfd9d3] bg-white px-2.5 py-2 text-base sm:text-sm text-[#1b3026] font-normal disabled:bg-[#f4f6f5] disabled:text-[#52645b] placeholder:text-[#76827c]';
+const actionStyle = 'inline-flex justify-center items-center gap-2 text-white font-semibold text-sm rounded-lg px-4 min-h-11 disabled:opacity-50';
+const primary = actionStyle + ' bg-[#226746] hover:bg-[#194f36]';
+const panel = 'min-w-0 rounded-xl bg-white border border-[#dfe6e1]';
+const labelStyle = 'block min-w-0 text-[13px] font-semibold';
+const hint = 'text-xs leading-relaxed text-[#5b6962]';
+const textButton = 'inline-flex items-center justify-center gap-1.5 min-h-10 text-[13px] font-semibold text-[#216845] hover:underline';
 const states = {
-  pending_hr: ['Menunggu HRD', 'bg-blue-50 text-blue-800'],
-  approved: ['Disetujui', 'bg-green-50 text-green-800'],
-  rejected: ['Ditolak', 'bg-red-50 text-red-700'],
+  pending_hr: ['Menunggu HRD', 'text-[#8b5816] bg-[#fcf4e5]'],
+  approved: ['Disetujui', 'text-[#226346] bg-[#eaf4ee]'],
+  rejected: ['Ditolak', 'text-[#a23937] bg-[#fbeeed]'],
 };
 const clock = (value?: string | null) => value?.slice(0, 5) || '—';
 const dayLabel = (value: string) => new Date(value.slice(0,10) + 'T00:00:00').toLocaleDateString('id-ID', {day:'numeric',month:'short',year:'numeric'});
 const stamp = (value: string) => new Date(value).toLocaleString('id-ID', {timeZone:'Asia/Jakarta', day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
 const shiftLabel = (s: ShiftInfo) => s.shift_name + ' · ' + s.shift_start.slice(11,16) + ' – ' + s.shift_end.slice(11,16) + (s.shift_start.slice(0,10) !== s.shift_end.slice(0,10) ? ' (+1 hari)' : '');
 const kind = (s: ShiftInfo) => s.original_in ? 'Lupa pulang' : s.original_out ? 'Lupa masuk' : 'Lupa masuk dan pulang';
+const needsBoth = (s: ShiftInfo) => !s.original_in && !s.original_out;
+const firstProof = (s: ShiftInfo) => s.original_in ? 'Foto bukti pulang' : 'Foto bukti masuk';
 const message = (e: unknown) => e instanceof Error ? e.message : 'Terjadi kesalahan. Silakan coba lagi.';
 
 function Times({ start, end, review = false }: { start: string | null; end: string | null; review?: boolean }) {
-  return <div className="grid grid-cols-2 gap-3">
-    {(['in','out'] as const).map(key => {
-      const value = key === 'in' ? start : end;
-      return <label className="min-w-0 text-xs font-semibold" key={key}>
-        {key === 'in' ? 'Jam masuk' : 'Jam pulang'}
-        <input type="time" className={field} name={'check_' + key} defaultValue={value?.slice(0,5)} disabled={!review && !!value} required />
-        {!review && value && <span className="block mt-1 font-normal text-gray-500">Tercatat di sistem</span>}
-      </label>;
+  return <div className="grid grid-cols-2 gap-2.5 @sm:gap-4">
+    {(['in', 'out'] as const).map(key => {
+      const entry = key === 'in';
+      const value = entry ? start : end;
+      return <div className="space-y-2.5" key={key}>
+        <label className={labelStyle}>
+          {entry ? 'Jam masuk' : 'Jam pulang'}
+          <input type="time" className={field + ' tabular-nums'} name={'check_' + key}
+            defaultValue={value?.slice(0,5)} disabled={!review && !!value} required />
+        </label>
+        {!review && (value ?
+          <div className="flex flex-col items-center justify-center min-h-[84px] @sm:min-h-24 gap-1.5 text-center text-xs text-[#5b6962]">
+            <Check size={18} className="text-[#28704f]" />Sudah tercatat
+          </div> :
+          <PhotoInput name={!entry && !start ? 'photo_out' : 'photo'} label={entry ? 'Bukti masuk' : 'Bukti pulang'} />
+        )}
+      </div>;
     })}
   </div>;
 }
 
-function PersonalForm({ onSent }: { onSent: () => void }) {
+function PersonalForm({ onSent, showHistory }: { onSent: () => void; showHistory: () => void }) {
   const today = new Date().toLocaleDateString('sv-SE', {timeZone:'Asia/Jakarta'});
   const [day, setDay] = useState(today);
   const [revision, setRevision] = useState(0);
@@ -71,8 +86,11 @@ function PersonalForm({ onSent }: { onSent: () => void }) {
     const body = new FormData(e.currentTarget);
     body.set('work_date', day);
     body.set('schedule_id', String(selected));
-    const photo = body.get('photo');
-    if (!(photo instanceof File) || photo.size > 5 * 1024 * 1024) return setError('Ukuran foto maksimal 5 MB.');
+    for (const key of needsBoth(shift) ? ['photo', 'photo_out'] : ['photo']) {
+      const photo = body.get(key);
+      if (!(photo instanceof File) || !photo.size) return setError('Lengkapi semua foto bukti.');
+      if (photo.size > 5 * 1024 * 1024) return setError('Ukuran maksimal 5 MB per foto.');
+    }
     setSending(true); setError('');
     try {
       await corrections.send(body);
@@ -81,63 +99,134 @@ function PersonalForm({ onSent }: { onSent: () => void }) {
     finally { setSending(false); }
   }
 
-  return <form onSubmit={submit} className={panel + ' space-y-4'}>
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="font-bold text-base">Ajukan koreksi</h2>
-      {preview && day && <span className="rounded-lg bg-green-50 text-green-800 text-xs font-semibold px-3 py-2">
-        {dayLabel(day).split(' ').slice(1).join(' ')} · {preview.used} dari {preview.limit} pengajuan
-      </span>}
+  return <form onSubmit={submit} className={panel + ' @container'}>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#e4e9e6] px-4 @md:px-6 py-1 @sm/page:py-4">
+      <h2 className="text-base font-semibold hidden @sm/page:block">Pengajuan baru</h2>
+      <button type="button" className={textButton + ' @sm/page:hidden order-last'} onClick={showHistory}>
+        Riwayat <ChevronDown size={15}/>
+      </button>
+      {preview && day && <div className="flex items-center gap-2 text-xs text-[#52645b]">
+        <span className="flex gap-1" aria-hidden="true">
+          {Array.from({length: preview.limit}, (_, i) => <span key={i}
+            className={'h-1.5 w-3 @sm:w-4 rounded-sm ' + (i < preview.used ? 'bg-[#2c7653]' : 'bg-[#dfe7e2]')} />)}
+        </span>
+        {dayLabel(day).split(' ')[1]} · {preview.used}/{preview.limit} terpakai
+      </div>}
     </div>
-    <p className="text-xs text-gray-600 leading-relaxed">Pilih tanggal mulai shift. Pengajuan dibuka saat shift selesai hingga pukul 23.59 WIB pada hari ketiga setelahnya. Maksimal tiga kali per bulan, di luar pengajuan yang ditolak.</p>
-    <div className="flex items-end gap-2">
-      <label className="min-w-0 flex-1 font-semibold text-xs">Tanggal mulai shift
-        <input type="date" required max={today} value={day} disabled={sending} className={field} onChange={e=>{setDay(e.target.value); setSuccess(false);}} />
-      </label>
-      <button type="button" aria-label="Perbarui jadwal" disabled={sending} onClick={()=>setRevision(r=>r+1)} className="h-11 w-11 rounded-xl border border-gray-200 grid place-items-center"><RefreshCw size={16}/></button>
+    <div className="px-4 @md:px-6 py-4 @sm:py-5 space-y-3.5 @sm:space-y-5">
+      <div className="space-y-2 @sm:space-y-3">
+        <div className="grid gap-2 @sm:gap-3 @sm:grid-cols-2">
+          <label className={labelStyle}>Tanggal mulai shift
+            <input type="date" required max={today} value={day} disabled={sending} className={field}
+              onChange={e => { setDay(e.target.value); setSuccess(false); }} />
+          </label>
+          {preview && preview.shifts.length > 1 ? <label className={labelStyle}>Jadwal shift
+            <select className={field} value={selected} disabled={sending}
+              onChange={e => { setSelected(Number(e.target.value)); setError(''); }}>
+              {preview.shifts.map(s => <option key={s.schedule_id} value={s.schedule_id}>{shiftLabel(s)}</option>)}
+            </select>
+          </label> : shift && <div className="flex flex-wrap items-center justify-between gap-x-2 @sm:block">
+            <span className={labelStyle}>Jadwal shift</span>
+            <div className="text-[13px] tabular-nums @sm:mt-1.5 @sm:flex @sm:items-center @sm:min-h-11 @sm:px-3 @sm:rounded-lg @sm:bg-[#f4f6f5]">
+              {shiftLabel(shift)} WIB
+            </div>
+          </div>}
+        </div>
+        {day && !preview && !error && <p className={hint}>Memeriksa jadwal…</p>}
+        {success && <p role="status" className="text-[#215f43] font-medium">Pengajuan terkirim ke HRD. Pantau statusnya di riwayat.</p>}
+        {shift && !blocked && <div className={'flex items-start gap-2 ' + hint}>
+          <Clock3 size={14} className="mt-0.5" />
+          <span>Batas pengajuan {dayLabel(shift.deadline)}, 23.59 WIB</span>
+        </div>}
+        {preview && blocked && !success && <p className="border-l-2 border-amber-500 pl-3 text-[13px] text-amber-900" role="status">{blocked}</p>}
+        {((preview && blocked) || (!preview && error)) && <button type="button" className={textButton}
+          disabled={sending} onClick={() => setRevision(r => r + 1)}><RefreshCw size={14}/>Perbarui jadwal</button>}
+      </div>
+
+      {shift && !blocked && <fieldset disabled={sending} key={day+selected} className="min-w-0 space-y-3.5 @sm:space-y-5 border-t border-[#e4e9e6] pt-3 @sm:pt-4">
+        <div className="space-y-2 @sm:space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+            <h3 className="text-[15px] font-semibold">{kind(shift)}</h3>
+            <span className={hint}>Jam aktual (WIB)</span>
+          </div>
+          <Times start={shift.original_in} end={shift.original_out} />
+          <div className={hint}>
+            <p>{needsBoth(shift) ? 'Dua foto berbeda.' : 'Satu foto.'} JPG, PNG, WebP · Maks. 5 MB per foto.</p>
+            <p>Hindari foto pasien dan data medis.</p>
+          </div>
+        </div>
+        <label className={labelStyle}>Alasan
+          <textarea name="reason" className={field + ' resize-y'} required maxLength={500} rows={2}
+            placeholder="Mengapa absensi belum lengkap?" />
+        </label>
+        <button className={primary+' w-full'} disabled={sending}>{sending ? 'Mengirim…' : 'Kirim pengajuan'}</button>
+      </fieldset>}
+      {error && <p role="alert" className="text-red-700">{error}</p>}
     </div>
-    {success && <p role="status" className="text-green-800 font-semibold">Pengajuan terkirim ke HRD. Pantau statusnya di riwayat.</p>}
-    {day && !preview && !error && <p>Memeriksa jadwal…</p>}
-    {preview && preview.shifts.length > 1 && <label className="block text-xs font-semibold">Jadwal shift
-      <select className={field} value={selected} disabled={sending} onChange={e=>setSelected(Number(e.target.value))}>
-        {preview.shifts.map(s=><option key={s.schedule_id} value={s.schedule_id}>{shiftLabel(s)}</option>)}
-      </select>
-    </label>}
-    {shift && <div className="rounded-xl bg-slate-50 px-3 py-3 text-xs leading-relaxed">
-      <div className="font-semibold text-slate-800">{shiftLabel(shift)} WIB</div>
-      <div className="text-gray-600">Batas pengajuan {dayLabel(shift.deadline)}, 23.59 WIB</div>
-    </div>}
-    {preview && blocked && !success && <p className="rounded-xl bg-amber-50 text-amber-900 px-3 py-3" role="status">{blocked}</p>}
-    {shift && !blocked && <fieldset disabled={sending} key={day+selected} className="min-w-0 space-y-4">
-      <div><p className="font-semibold text-green-800">{kind(shift)}</p><p className="mt-1 text-xs text-gray-500">Isi jam aktual dalam WIB. Hanya HRD yang bisa mengubah jam tercatat.</p></div>
-      <Times start={shift.original_in} end={shift.original_out}/>
-      <label className="block text-xs font-semibold">Alasan
-        <textarea name="reason" className={field} required maxLength={500} rows={3} placeholder="Jelaskan mengapa absensi belum lengkap" />
-      </label>
-      <label className="block text-xs font-semibold"><span className="flex items-center gap-2"><Camera size={16}/> Foto bukti wajib</span>
-        <input type="file" name="photo" required accept="image/jpeg,image/png,image/webp" className={field+' file:mr-2 file:rounded-lg file:bg-green-50 file:px-2 file:py-1 file:text-green-800 file:text-xs'} />
-        <span className="block mt-1.5 text-xs font-normal text-gray-500">JPG, PNG atau WebP hingga 5 MB. Hindari foto pasien dan data medis.</span>
-      </label>
-      <button className={primary+' w-full'} disabled={sending}><Send size={16}/>{sending ? 'Mengirim…' : 'Kirim pengajuan'}</button>
-    </fieldset>}
-    {error && <p role="alert" className="text-red-700">{error}</p>}
   </form>;
 }
 
-function Proof({id}: {id: number}) {
+function PhotoInput({ name, label }: { name: string; label: string }) {
+  const [photo, setPhoto] = useState<File>();
+  const [url, setUrl] = useState('');
+  const [error, setError] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!photo) return;
+    const src = URL.createObjectURL(photo);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [photo]);
+
+  function choose(file?: File) {
+    const problem = file && file.type && !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)
+      ? 'Pilih JPG, PNG, atau WebP.'
+      : file && file.size > 5 * 1024 * 1024 ? 'Maksimal 5 MB per foto.' : '';
+    if ((!file || problem) && input.current) input.current.value = '';
+    setError(problem);
+    setUrl('');
+    setPhoto(problem ? undefined : file);
+  }
+
+  return <div className="min-w-0">
+    <div className={'relative rounded-lg border ' + (photo ? 'border-[#b8cebf]' :
+      'border-dashed border-[#a5bbae] bg-[#f8fbf9] hover:bg-[#eff6f1]')}>
+      <label className="flex min-h-[84px] @sm:min-h-24 cursor-pointer flex-col items-center justify-center gap-1 p-2 rounded-lg focus-within:ring-2 focus-within:ring-[#34765a]">
+        <input ref={input} aria-label={'Foto ' + label.toLowerCase()} type="file" name={name} required accept="image/jpeg,image/png,image/webp"
+          className="sr-only" onChange={e => choose(e.target.files?.[0])} />
+        {photo && url ? <img src={url} className="h-12 @sm:h-16 w-full object-contain rounded" alt=""
+          onError={() => { choose(); setError('Foto tidak bisa dibuka.'); }} /> : <Camera size={20} strokeWidth={1.7} className="text-[#367252] mb-1" />}
+        <span className="text-xs text-center font-semibold">{label}</span>
+        <span className="text-xs text-[#216845]">{photo ? 'Ganti foto' : 'Pilih foto'}</span>
+      </label>
+      {photo && <button type="button" aria-label={'Hapus foto ' + label.toLowerCase()} onClick={() => choose()}
+        className="absolute right-0 top-0 grid place-items-center size-10 text-gray-800">
+        <span className="rounded-full bg-white border border-gray-200 p-1"><X size={15}/></span>
+      </button>}
+    </div>
+    {error && <p className="mt-1 text-xs text-red-700" role="alert">{error}</p>}
+  </div>;
+}
+
+function Proof({id, label, second = false}: {id: number; label: string; second?: boolean}) {
   const [url, setUrl] = useState('');
   const [failed, setFailed] = useState(false);
   useEffect(()=>{
     const controller = new AbortController();
     let src = '';
-    corrections.photo(id, controller.signal).then(blob=>{
+    corrections.photo(id, controller.signal, second).then(blob=>{
       if (!controller.signal.aborted) { src = URL.createObjectURL(blob); setUrl(src); }
     }).catch(()=>{ if (!controller.signal.aborted) setFailed(true); });
     return ()=>{controller.abort(); if(src) URL.revokeObjectURL(src);};
-  },[id]);
-  if (failed) return <p className="text-red-700">Foto tidak bisa dibuka. Coba buka kembali rincian.</p>;
-  return url ? <a href={url} target="_blank" rel="noreferrer" className="block text-green-800 font-semibold">
-    <img src={url} onError={()=>setFailed(true)} alt="Foto bukti kehadiran" className="w-full max-h-64 object-contain bg-slate-50 rounded-xl mb-2"/>Perbesar foto
-  </a> : <p>Memuat foto…</p>;
+  },[id, second]);
+  return <div className="min-w-0">
+    <p className="font-semibold mb-2">{label}</p>
+    {failed ? <p className="text-red-700">Foto tidak bisa dibuka. Coba buka kembali rincian.</p>
+      : url ? <a href={url} target="_blank" rel="noreferrer" className={textButton + ' flex-col w-full'}>
+        <img src={url} onError={()=>setFailed(true)} alt={label} className="w-full h-32 @sm:h-40 object-contain bg-[#f4f6f5] rounded-lg mb-2"/>Perbesar foto
+      </a> : <p>Memuat foto…</p>}
+  </div>;
 }
 type Mode = 'personal' | 'hr';
 const canReview = (mode: Mode, r: Correction) => mode === 'hr' && r.status === 'pending_hr';
@@ -166,48 +255,88 @@ function Row({r, mode, update, used}: {used:number; r:Correction; mode: Mode; up
     finally { setBusy(false); }
   }
 
-  return <article className={panel + ' text-sm [overflow-wrap:anywhere]'}>
-    <button type="button" aria-expanded={open} className="w-full text-left" onClick={()=>setOpen(v=>!v)}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-bold">{personal ? dayLabel(r.work_date) : r.employee?.user?.name || 'Pegawai'}</span>
-        <span className={'inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-semibold '+style}>{label}<ChevronDown size={14} className={open?'rotate-180':''}/></span>
-      </div>
-      {!personal && <p className="mt-1 text-xs text-gray-500">{r.by_pj?'PJ Bagian · ':''}{r.department?.name || 'Tanpa unit'} · {dayLabel(r.work_date)} · Kuota terpakai {used}/3</p>}
-      <p className="mt-2 text-xs text-gray-600">{shiftLabel(r)} WIB</p>
-      <div className="flex flex-wrap justify-between gap-2 mt-2 font-medium">
-        <span>{kind(r)}</span><span className="font-bold tabular-nums">{clock(r.approved_in || r.requested_in)} – {clock(r.approved_out || r.requested_out)}</span>
-      </div>
-      <p className="mt-2 text-xs font-semibold text-green-700">{open ? 'Tutup rincian' : canReview(mode,r) ? 'Periksa foto dan pengajuan' : 'Lihat rincian'}</p>
+  return <article className="@container border-t border-[#e4e9e6] text-[13px] [overflow-wrap:anywhere]">
+    <button type="button" aria-expanded={open}
+      className="flex w-full items-center gap-2 @md:gap-4 px-4 py-4 @md:px-6 text-left hover:bg-[#f8faf9]"
+      onClick={() => setOpen(v => !v)}>
+      <span className={'flex-1 grid gap-x-4 gap-y-2 ' + (!personal ? '@3xl:grid-cols-[1fr_1fr_auto] @3xl:items-center' : '')}>
+        <span className="flex flex-wrap gap-x-3 gap-y-1.5 items-center justify-between">
+          <span className="text-[14px] font-semibold">
+            {personal ? dayLabel(r.work_date) : r.employee?.user?.name || 'Pegawai'}
+          </span>
+          <span className={'rounded px-2 py-1 text-xs font-medium ' + style + (personal ? '' : ' @3xl:hidden')}>{label}</span>
+          {!personal && <span className={'w-full ' + hint}>
+            {r.by_pj ? 'PJ Bagian · ' : ''}{r.department?.name || 'Tanpa unit'} · {dayLabel(r.work_date)}
+          </span>}
+        </span>
+        <span className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-[13px] font-normal">
+          <span>{kind(r)}</span>
+          <span className="tabular-nums font-semibold">{clock(r.approved_in || r.requested_in)} – {clock(r.approved_out || r.requested_out)}</span>
+          {!personal && <span className={'w-full ' + hint}>{shiftLabel(r)} WIB · Kuota {used}/3</span>}
+        </span>
+        {!personal && <span className={'hidden @3xl:inline-block rounded px-2 py-1 text-xs font-medium ' + style}>{label}</span>}
+      </span>
+      <span className="sr-only">{open ? 'Tutup rincian' : canReview(mode,r) ? 'Periksa foto dan pengajuan' : 'Lihat rincian'}</span>
+      <ChevronDown size={16} className={'text-[#52645b] ' + (open ? 'rotate-180' : '')} />
     </button>
-    {open && <div className="border-t border-gray-100 space-y-3 mt-4 pt-4 text-[13px]">
-      <div className="rounded-xl bg-slate-50 p-3 space-y-1">
-        <p>Tercatat sebelumnya · {clock(r.original_in)} – {clock(r.original_out)}</p>
-        <p>Diajukan · {clock(r.requested_in)} – {clock(r.requested_out)}</p>
-        {r.approved_in && <p className="text-green-800 font-semibold">Disetujui · {clock(r.approved_in)} – {clock(r.approved_out)} · Bebas potongan keterlambatan</p>}
+    {open && <div className="mx-4 @md:mx-6 border-t border-[#e4e9e6] py-4 space-y-4">
+      <div className={personal ? 'space-y-4' : 'grid gap-5 @3xl:grid-cols-2 @3xl:gap-8'}>
+        <div className="space-y-3">
+          {personal && <p className="font-semibold">{shiftLabel(r)} WIB</p>}
+          <table className="w-full text-[13px] text-right">
+            <thead className="text-[#5b6962] text-xs">
+              <tr><th className="text-left font-medium">Jam (WIB)</th>
+                <th className="font-medium py-1.5">Masuk</th><th className="font-medium">Pulang</th></tr>
+            </thead>
+            <tbody>
+              <tr className="border-t border-[#e4e9e6]">
+                <th className="text-left font-normal py-2">Tercatat</th>
+                <td>{clock(r.original_in)}</td><td>{clock(r.original_out)}</td>
+              </tr>
+              <tr className="border-t border-[#e4e9e6]">
+                <th className="text-left font-normal py-2">Diajukan</th>
+                <td>{clock(r.requested_in)}</td><td>{clock(r.requested_out)}</td>
+              </tr>
+              {r.approved_in && <tr className="border-t border-[#e4e9e6] text-[#226346] font-semibold">
+                <th className="text-left py-2">Disetujui</th>
+                <td>{clock(r.approved_in)}</td><td>{clock(r.approved_out)}</td>
+              </tr>}
+            </tbody>
+          </table>
+          {r.approved_in && <p className="text-xs text-[#226346]">Bebas potongan keterlambatan</p>}
+          <div>
+            <p className={hint}>Alasan · Dikirim {stamp(r.created_at)} WIB</p>
+            <p className="mt-1 whitespace-pre-wrap">{r.reason}</p>
+          </div>
+        </div>
+        <div className={r.has_second_photo ? 'grid grid-cols-2 gap-3' : ''}>
+          <Proof id={r.id} label={needsBoth(r) && !r.has_second_photo ? 'Foto bukti pengajuan lama' : firstProof(r)} />
+          {r.has_second_photo && <Proof id={r.id} label="Foto bukti pulang" second />}
+        </div>
       </div>
-      <p className="text-gray-500">Dikirim {stamp(r.created_at)} WIB</p>
-      <p className="whitespace-pre-wrap">{r.reason}</p>
-      <Proof id={r.id}/>
-      {r.hr_at && <p className="border-l-2 border-green-300 pl-3">
-        <strong>HRD · {r.hr?.name || 'Administrator'}</strong> · {stamp(r.hr_at)} WIB<br/>{r.hr_note}
-      </p>}
-      {canReview(mode,r) && (!action ? <div className="grid grid-cols-2 gap-2">
-        <button className="rounded-xl border border-red-200 text-red-700 font-semibold" onClick={()=>setAction('reject')}>Tolak</button>
-        <button className={primary} onClick={()=>setAction('approve')}><Check size={16}/> Setujui</button>
-      </div> : <form className="space-y-3" onSubmit={review}>
-        {action==='approve' && mode==='hr' && <>
-          <p className="font-semibold">Jam final HRD (WIB)</p>
-          <Times start={r.requested_in} end={r.requested_out} review/>
-          <p className="text-xs">Konfirmasi akan memperbarui absensi dan membebaskan potongan keterlambatan untuk tanggal ini.</p>
-        </>}
-        <label className="block">{action==='reject' ? 'Alasan penolakan wajib diisi' : 'Catatan persetujuan (opsional)'}
-          <textarea className={field} name="note" required={action==='reject'} maxLength={500} rows={2}/>
-        </label>
+      {r.hr_at && <div className="border-t border-[#e4e9e6] pt-3">
+        <p className={hint}>HRD · {r.hr?.name || 'Administrator'} · {stamp(r.hr_at)} WIB</p>
+        {r.hr_note && <p className="mt-1 whitespace-pre-wrap">{r.hr_note}</p>}
+      </div>}
+      {canReview(mode,r) && (!action ? <div className="grid grid-cols-2 gap-3 @md:flex @md:justify-end">
+        <button className="rounded-lg border border-red-200 text-red-700 text-sm px-5 font-semibold" onClick={() => setAction('reject')}>Tolak</button>
+        <button className={primary} onClick={() => setAction('approve')}><Check size={16}/> Setujui</button>
+      </div> : <form className="border-t border-[#e4e9e6] pt-4 space-y-4" onSubmit={review}>
+        <div className="grid gap-4 @3xl:grid-cols-2 @3xl:gap-8">
+          {action === 'approve' && <div className="space-y-2">
+            <p className="font-semibold">Jam final HRD (WIB)</p>
+            <Times start={r.requested_in} end={r.requested_out} review />
+            <p className={hint}>Persetujuan memperbarui absensi dan membebaskan potongan keterlambatan.</p>
+          </div>}
+          <label className={labelStyle}>{action === 'reject' ? 'Alasan penolakan (wajib)' : 'Catatan persetujuan (opsional)'}
+            <textarea className={field} name="note" required={action === 'reject'} maxLength={500} rows={3}/>
+          </label>
+        </div>
         {error && <p className="text-red-700" role="alert">{error}</p>}
-        <div className="flex flex-wrap gap-2">
-          <button type="button" disabled={busy} onClick={()=>{setAction(undefined);setError('');}} className="px-3 min-h-11 border border-gray-200 rounded-xl">Batal</button>
-          <button disabled={busy} className={action==='reject'?'min-h-11 px-4 text-white bg-red-600 rounded-xl':primary}>
-            {busy?'Memproses…':action==='reject'?'Konfirmasi penolakan':'Konfirmasi persetujuan'}
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <button type="button" disabled={busy} onClick={() => {setAction(undefined);setError('');}} className={textButton}>Batal</button>
+          <button disabled={busy} className={action === 'reject' ? actionStyle + ' bg-red-700 hover:bg-red-800' : primary}>
+            {busy ? 'Memproses…' : action === 'reject' ? 'Konfirmasi penolakan' : 'Konfirmasi persetujuan'}
           </button>
         </div>
       </form>)}
@@ -259,41 +388,76 @@ export function AttendanceCorrections({mode, onUpdate}: {mode:Mode; onUpdate?:()
       XLSX.writeFile(book,'Rekap_Lupa_Absen.xlsx');
     } catch { setNotice('Ekspor gagal. Coba lagi.'); }
   }
-  return <div className={'mx-auto max-w-6xl text-gray-900 text-sm space-y-4 '+(personal?'p-3 sm:p-5':'')}>
-    <header className="flex flex-wrap gap-3 items-center justify-between">
-      <div className="flex items-center gap-3">
-        <div className="rounded-2xl p-3 bg-green-100 text-green-800"><Clock3 size={22}/></div>
-        <div><h1 className="font-bold text-xl">Lupa Absen</h1>
-          <p className="text-xs text-gray-600 mt-1">{personal?'Ajukan koreksi ke HRD':'Persetujuan HRD'+' · '+pending+' perlu diperiksa'}</p>
-        </div>
+  const history = useRef<HTMLElement>(null);
+  function showHistory() {
+    history.current?.focus({ preventScroll: true });
+    history.current?.scrollIntoView({ block: 'start' });
+  }
+  const selectStyle = 'max-w-full min-w-0 min-h-10 bg-white text-[13px] rounded-lg border border-[#d6dfd9] px-2';
+  return <div className={'mx-auto max-w-[1160px] text-[#203229] text-sm @container/page ' +
+    (personal ? '[.employee-main_&]:p-3 md:[.employee-main_&]:p-6 xl:[.employee-main_&]:p-8' : '')}>
+    <header className={'flex flex-wrap items-center justify-between gap-3 mb-4 @lg/page:mb-6 ' +
+      (personal ? '@max-sm/page:max-md:[.employee-main_&]:hidden' : '')}>
+      <div>
+        <h1 className="text-[22px] font-semibold tracking-tight">{personal ? 'Lupa Absen' : 'Pengajuan Lupa Absen'}</h1>
+        <p className="mt-1 text-[13px] text-[#5b6962]">
+          {personal ? 'Lengkapi jam kehadiran untuk diperiksa HRD.' : pending + ' pengajuan menunggu pemeriksaan HRD'}
+        </p>
       </div>
-      {!personal && <button className={primary} onClick={download} disabled={!filtered.length || loading || !!error}><Download size={16}/>Excel</button>}
+      {personal ? <button className="hidden @sm/page:@max-[900px]/page:flex items-center gap-1.5 min-h-10 text-[13px] font-semibold text-[#216845]"
+        onClick={showHistory}>
+        Riwayat <ChevronDown size={15}/>
+      </button> : <button className={primary} onClick={download} disabled={!filtered.length || loading || !!error}>
+        <Download size={16}/>Excel
+      </button>}
     </header>
-    <div className={personal?'grid gap-5 items-start xl:grid-cols-2':'space-y-4'}>
-      {personal && <PersonalForm onSent={reload}/>}
-      <section className="min-w-0 space-y-3">
-        <div className="flex flex-wrap justify-between items-center gap-2">
-          <h2 className="font-bold text-base">{personal?'Riwayat pengajuan':'Pengajuan pegawai'}</h2>
-          <button className="flex items-center gap-1.5 text-green-800 text-xs font-semibold min-h-10" onClick={reload}><RefreshCw size={14}/>Muat ulang</button>
+    <div className={personal ? 'grid items-start gap-5 @min-[900px]/page:grid-cols-[1.14fr_1fr] @min-[900px]/page:gap-6' : ''}>
+      {personal && <div className="space-y-2">
+        <PersonalForm onSent={reload} showHistory={showHistory}/>
+        <details className="px-1 text-[13px] text-[#52645b]">
+          <summary className="cursor-pointer py-2.5 font-medium">Aturan pengajuan</summary>
+          <ul className="list-disc pl-5 space-y-1 pb-2 leading-relaxed">
+            <li>Ajukan setelah shift selesai, paling lambat pukul 23.59 WIB pada hari ketiga setelahnya.</li>
+            <li>Maksimal 3 pengajuan per bulan berdasarkan tanggal mulai shift. Pengajuan yang ditolak tidak dihitung.</li>
+            <li>Dua foto untuk shift yang sama tetap dihitung sebagai satu pengajuan. Hanya HRD yang dapat mengubah jam tercatat.</li>
+          </ul>
+        </details>
+      </div>}
+      <section ref={history} tabIndex={-1} aria-label={personal ? 'Riwayat pengajuan' : 'Pengajuan pegawai'}
+        className={panel + ' @container focus:outline-none'}>
+        <div className="flex flex-wrap justify-between items-center gap-x-3 gap-y-1 px-4 @md:px-6 py-2">
+          <h2 className="text-base font-semibold">{personal ? 'Riwayat pengajuan' : 'Pengajuan pegawai'}</h2>
+          <button aria-label="Muat ulang" title="Muat ulang" className={textButton + ' min-w-10'} onClick={reload}>
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''}/><span className="hidden @sm:inline">Muat ulang</span>
+          </button>
         </div>
-        <div className="flex flex-wrap gap-2">
-          {!personal && <label className="flex min-w-0 flex-auto items-center gap-2 bg-white border border-gray-200 px-3 rounded-xl">
-            <Search size={16}/><input type="search" placeholder="Cari nama, unit, atau tanggal" aria-label="Cari pengajuan" className="min-w-0 w-full min-h-11" value={query} onChange={e=>{setQuery(e.target.value);setLimit(15);}}/>
+        <div className="flex flex-wrap items-center gap-2 px-4 @md:px-6 pb-4">
+          {!personal && <label className="flex min-w-0 w-full @2xl:w-auto @2xl:flex-1 items-center gap-2 border border-[#d6dfd9] px-3 rounded-lg">
+            <Search size={16} className="text-[#61736a]"/>
+            <input type="search" placeholder="Cari nama, unit, atau tanggal" aria-label="Cari pengajuan"
+              className="min-w-0 w-full min-h-10 text-[13px]" value={query} onChange={e => {setQuery(e.target.value);setLimit(15);}}/>
           </label>}
-          {!personal && <select aria-label="Bulan shift" className="bg-white border border-gray-200 rounded-xl px-3 min-h-11 max-w-full" value={month} onChange={e=>{setMonth(e.target.value);setLimit(15);}}>
+          {!personal && <select aria-label="Bulan shift" className={selectStyle} value={month} onChange={e => {setMonth(e.target.value);setLimit(15);}}>
             <option value="">Semua bulan</option>
-            {months.map(m=><option key={m} value={m}>{dayLabel(m+'-01').split(' ').slice(1).join(' ')}</option>)}
+            {months.map(m => <option key={m} value={m}>{dayLabel(m+'-01').split(' ').slice(1).join(' ')}</option>)}
           </select>}
-          <select aria-label="Status pengajuan"  value={filter} onChange={e=>{setFilter(e.target.value);setLimit(15);}} className="bg-white border border-gray-200 rounded-xl px-3 min-h-11 max-w-full">
+          <select aria-label="Status pengajuan" value={filter} onChange={e => {setFilter(e.target.value);setLimit(15);}} className={selectStyle}>
             <option value="all">Semua status</option>
-            {Object.entries(states).map(([key,[label]])=><option key={key} value={key}>{label}</option>)}
+            {Object.entries(states).map(([key,[label]]) => <option key={key} value={key}>{label}</option>)}
           </select>
+          {personal && !loading && !error && <span className={hint + ' ml-auto'}>{filtered.length} pengajuan</span>}
         </div>
-        {notice && <p className="flex justify-between text-green-800" role="status">{notice}<button aria-label="Tutup" onClick={()=>setNotice('')}><X size={16}/></button></p>}
-        {loading ? <p>Memuat pengajuan…</p> : error ? <p className="text-red-700" role="alert">{error}</p> :
-          !filtered.length ? <div className={panel+' text-gray-500'}>{rows.length?'Tidak ada pengajuan yang sesuai.':'Belum ada pengajuan lupa absen.'}</div> :
-          filtered.slice(0,limit).map(r=><Row key={r.id} used={usage.get(bucket(r)) ?? 0} r={r} mode={mode} update={()=>{setNotice('Keputusan berhasil disimpan.');reload();onUpdate?.();}}/>)}
-        {!loading && filtered.length>limit && <button className={primary} onClick={()=>setLimit(n=>n+15)}>Tampilkan lebih banyak</button>}
+        {notice && <p className="flex justify-between items-center px-4 bg-[#eff5f1] text-[#215f43]" role="status">
+          {notice}<button className="grid size-10 place-items-center" aria-label="Tutup" onClick={() => setNotice('')}><X size={16}/></button>
+        </p>}
+        {loading ? <p className="p-5">Memuat pengajuan…</p> : error ? <p className="p-5 text-red-700" role="alert">{error}</p> :
+          !filtered.length ? <div className="border-t border-[#e4e9e6] px-4 py-9 text-center text-[13px] text-[#5b6962]">
+            {rows.length ? 'Tidak ada pengajuan yang sesuai.' : 'Belum ada pengajuan lupa absen.'}
+          </div> :
+          filtered.slice(0,limit).map(r => <Row key={r.id} used={usage.get(bucket(r)) ?? 0} r={r} mode={mode}
+            update={() => {setNotice('Keputusan berhasil disimpan.'); reload(); onUpdate?.();}} />)}
+        {!loading && !error && filtered.length > limit && <button className={textButton + ' w-full border-t border-[#e4e9e6]'}
+          onClick={() => setLimit(n => n + 15)}>Tampilkan lebih banyak</button>}
       </section>
     </div>
   </div>;

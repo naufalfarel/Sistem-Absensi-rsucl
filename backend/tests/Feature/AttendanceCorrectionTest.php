@@ -53,7 +53,8 @@ class AttendanceCorrectionTest extends TestCase
     {
         return $changes + ['work_date' => '2026-12-23', 'schedule_id' => $this->shift->id,
             'check_in' => '08:45', 'check_out' => '16:10', 'reason' => 'Lupa merekam kehadiran',
-            'photo' => UploadedFile::fake()->image('bukti.jpg')];
+            'photo' => UploadedFile::fake()->image('bukti.jpg'),
+            'photo_out' => UploadedFile::fake()->image('pulang.png')];
     }
 
     private function review(User $user, string $action = 'approve', array $extra = [])
@@ -125,6 +126,34 @@ class AttendanceCorrectionTest extends TestCase
         $this->getJson("$this->url?personal=1")->assertJsonPath('data.0.hr_note', 'Foto tidak jelas');
     }
 
+    public function test_two_missing_times_need_separate_private_photos_for_one_request(): void
+    {
+        $this->actingAs($this->staff);
+        $this->postJson($this->url, $this->payload(['photo_out' => null]))->assertJsonValidationErrors('photo_out');
+        $this->postJson($this->url, $this->payload(['photo_out' => UploadedFile::fake()->image('copy.jpg')]))
+            ->assertJsonValidationErrors('photo_out');
+        $this->postJson($this->url, $this->payload(['photo_out' => UploadedFile::fake()->image('large.png')->size(5121)]))
+            ->assertJsonValidationErrors('photo_out');
+        $this->assertCount(0, Storage::disk('local')->allFiles());
+        $this->assertDatabaseCount('attendance_corrections', 0);
+
+        $this->postJson($this->url, $this->payload())->assertCreated();
+        $id = AttendanceCorrection::firstOrFail()->id;
+        $this->getJson("$this->url?personal=1")->assertJsonPath('data.0.has_second_photo', true)
+            ->assertJsonMissingPath('data.0.second_photo_path')->assertJsonMissingPath('data.0.photo_path');
+        $this->getJson("$this->url/preview?work_date=2026-12-23")->assertJsonPath('used', 1);
+        $this->get("$this->url/$id/photo")->assertOk()->assertHeader('Content-Type', 'image/jpeg');
+        $this->get("$this->url/$id/photo?second=1")->assertOk()->assertHeader('Content-Type', 'image/png');
+        $this->actingAs($this->pj)->getJson("$this->url/$id/photo?second=1")->assertForbidden();
+        $this->actingAs($this->hr)->get("$this->url/$id/photo?second=1")->assertOk();
+
+        // Earlier submissions can have two missing times and a single shared proof.
+        AttendanceCorrection::firstOrFail()->update(['second_photo_path' => null]);
+        $this->getJson($this->url)->assertJsonPath('data.0.has_second_photo', false);
+        $this->get("$this->url/$id/photo")->assertOk();
+        $this->getJson("$this->url/$id/photo?second=1")->assertNotFound();
+    }
+
     public function test_proof_times_duplicate_and_monthly_limit(): void
     {
         $this->actingAs($this->staff);
@@ -138,7 +167,7 @@ class AttendanceCorrectionTest extends TestCase
         }
         $this->getJson("$this->url/preview?work_date=2026-12-20")->assertJsonPath('used', 3);
         $this->postJson($this->url, $this->payload(['work_date' => '2026-12-20']))->assertUnprocessable();
-        $this->assertCount(3, Storage::disk('local')->allFiles());
+        $this->assertCount(6, Storage::disk('local')->allFiles());
         $this->review($this->hr, 'reject', ['note' => 'Bukti kurang jelas'])->assertOk();
         $this->actingAs($this->staff)->postJson($this->url, $this->payload(['work_date' => '2026-12-20']))->assertCreated();
         $this->assertDatabaseCount('attendance', 0);
@@ -149,7 +178,8 @@ class AttendanceCorrectionTest extends TestCase
         $this->emp->update(['user_id' => $this->pj->id]);
         $this->emp->attendances()->create(['date' => '2026-12-23', 'status' => 'hadir', 'check_in' => '08:01:12']);
         $this->actingAs($this->pj)->postJson($this->url, $this->payload())->assertUnprocessable();
-        $this->postJson($this->url, $this->payload(['check_in' => null]))->assertCreated();
+        $this->postJson($this->url, $this->payload(['check_in' => null, 'photo_out' => null]))->assertCreated();
+        $this->assertCount(1, Storage::disk('local')->allFiles());
         $this->assertSame('pending_hr', AttendanceCorrection::first()->status);
         $this->review($this->pj)->assertForbidden();
         $this->review(User::factory()->create(['role' => 'super_admin']), 'approve', ['check_out' => '16:15'])->assertOk();
@@ -162,9 +192,9 @@ class AttendanceCorrectionTest extends TestCase
         $this->emp->attendances()->create(['date' => '2026-12-23', 'status' => 'alpha', 'check_out' => '16:00:00']);
         $this->actingAs($this->staff);
         $this->travelTo(Carbon::parse('2026-12-23 15:59:59'));
-        $this->postJson($this->url, $this->payload(['check_out' => null]))->assertUnprocessable();
+        $this->postJson($this->url, $this->payload(['check_out' => null, 'photo_out' => null]))->assertUnprocessable();
         $this->travelTo(Carbon::parse('2026-12-23 16:00:00'));
-        $this->postJson($this->url, $this->payload(['check_out' => null]))->assertCreated();
+        $this->postJson($this->url, $this->payload(['check_out' => null, 'photo_out' => null]))->assertCreated();
         $this->getJson("$this->url?personal=1")->assertJsonPath('data.0.status', 'pending_hr')
             ->assertJsonMissingPath('data.0.photo_path');
         $this->review($this->hr, 'approve', ['check_in' => '08:01'])->assertOk();

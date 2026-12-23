@@ -11,6 +11,7 @@ use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class AttendanceCorrectionController extends Controller
 {
@@ -60,7 +61,10 @@ class AttendanceCorrectionController extends Controller
         $user = $request->user();
         abort_unless($user->isAdmin() || $correction->employee?->user_id === $user->id, 403);
 
-        return Storage::disk('local')->response($correction->photo_path, null, [
+        $path = $request->boolean('second') ? $correction->second_photo_path : $correction->photo_path;
+        abort_unless($path && Storage::disk('local')->exists($path), 404);
+
+        return Storage::disk('local')->response($path, null, [
             'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
         ]);
     }
@@ -69,29 +73,53 @@ class AttendanceCorrectionController extends Controller
     {
         $user = $request->user();
         $employee = $this->applicant($user);
+        $photoRules = 'image|mimes:jpg,jpeg,png,webp|max:5120';
         $input = $request->validate([
             'work_date' => 'required|date_format:Y-m-d|before_or_equal:today',
             'schedule_id' => 'required|integer',
             'check_in' => 'nullable|date_format:H:i', 'check_out' => 'nullable|date_format:H:i',
             'reason' => 'required|string|max:500',
-            'photo' => 'required|image|mimes:jpg,jpeg,png,webp|max:5120',
-        ], ['photo.required' => 'Foto bukti wajib dilampirkan.', 'photo.max' => 'Ukuran foto maksimal 5 MB.']);
-        $path = $request->file('photo')->store('attendance-corrections', 'local');
-        abort_unless($path, 500, 'Foto gagal disimpan.');
+            'photo' => 'required|'.$photoRules,
+            'photo_out' => 'nullable|'.$photoRules,
+        ], [
+            'photo.required' => 'Foto bukti wajib dilampirkan.',
+            'photo.max' => 'Ukuran foto maksimal 5 MB.',
+            'photo_out.max' => 'Ukuran foto pulang maksimal 5 MB.',
+            'photo_out.image' => 'Bukti pulang harus berupa foto.',
+        ]);
+        $paths = [];
         try {
-            DB::transaction(function () use ($employee, $user, $input, $path) {
+            DB::transaction(function () use ($employee, $user, $input, &$paths) {
                 $employee = Employee::lockForUpdate()->findOrFail($employee->id);
                 $data = $this->service->prepare($employee, $input);
+                // The original photo field holds the only proof or the arrival proof for a pair.
+                $both = ! $data['original_in'] && ! $data['original_out'];
+                $out = $input['photo_out'] ?? null;
+                if ($both && ! $out) {
+                    throw ValidationException::withMessages(['photo_out' => 'Lampirkan foto bukti pulang juga.']);
+                }
+                if (! $both && $out) {
+                    throw ValidationException::withMessages(['photo_out' => 'Cukup satu foto untuk satu jam yang belum tercatat.']);
+                }
+                if ($out && hash_file('sha256', $input['photo']->path()) === hash_file('sha256', $out->path())) {
+                    throw ValidationException::withMessages(['photo_out' => 'Gunakan foto yang berbeda untuk bukti masuk dan pulang.']);
+                }
+                foreach (array_filter([$input['photo'], $out]) as $file) {
+                    $path = $file->store('attendance-corrections', 'local');
+                    abort_unless($path, 500, 'Foto gagal disimpan.');
+                    $paths[] = $path;
+                }
                 $item = AttendanceCorrection::create($data + [
                     'employee_id' => $employee->id, 'department_id' => $employee->department_id,
                     'by_pj' => $user->isPjBagian(), 'work_date' => $input['work_date'],
-                    'reason' => $input['reason'], 'photo_path' => $path,
+                    'reason' => $input['reason'], 'photo_path' => $paths[0],
+                    'second_photo_path' => $paths[1] ?? null,
                     'status' => 'pending_hr',
                 ]);
                 $this->notify($item, $this->hrIds(), $user->name.' mengajukan koreksi absensi.');
             });
         } catch (\Throwable $e) {
-            Storage::disk('local')->delete($path);
+            Storage::disk('local')->delete($paths);
             throw $e;
         }
 

@@ -21,6 +21,7 @@ export type Correction = ShiftInfo & {
   employee: { user: { name: string } };
   department: { name: string } | null;
   by_pj: boolean;
+  has_second_photo: boolean;
   reason: string;
   requested_in: string;
   requested_out: string;
@@ -45,8 +46,8 @@ export const corrections = {
   preview: (day: string) => api.get<Preview>(path + '/preview?work_date=' + day).then(checked),
   send: (form: FormData) => api.post<{success: boolean}>(path, form).then(checked),
   review: (id: number, body: Record<string, string>) => api.put<{success: boolean}>(path + '/' + id + '/review', body).then(checked),
-  photo: async (id: number, signal: AbortSignal) => {
-    const res = await fetch(getApiUrl() + '/api' + path + '/' + id + '/photo', {
+  photo: async (id: number, signal: AbortSignal, second: boolean) => {
+    const res = await fetch(getApiUrl() + '/api' + path + '/' + id + '/photo' + (second ? '?second=1' : ''), {
       headers: { Authorization: 'Bearer ' + getToken(), Accept: 'application/json' },
       credentials: 'include', signal,
     });
