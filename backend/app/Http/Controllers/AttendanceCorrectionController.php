@@ -150,7 +150,7 @@ class AttendanceCorrectionController extends Controller
             $item->status = $approve ? 'approved' : 'rejected';
             $item->save();
             $this->notify($item, [$employee->user_id], $approve
-                ? 'HRD menyetujui koreksi. Absensi sudah diperbarui.'
+                ? 'Koreksi disetujui. Absensi sudah diperbarui.'
                 : 'Koreksi ditolak. Lihat alasan di menu Lupa Absen.');
         });
 

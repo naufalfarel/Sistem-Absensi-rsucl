@@ -85,7 +85,7 @@ class AttendanceCorrectionService
         foreach (['in', 'out'] as $key) {
             $value = $input['check_'.$key] ?? null;
             $original = $shift['original_'.$key];
-            $this->ensure(! $original || ! $value, 'Jam yang sudah tercatat hanya dapat diubah HRD.');
+            $this->ensure(! $original || ! $value, 'Jam yang sudah tercatat hanya dapat diubah oleh admin.');
             $this->ensure((bool) ($original ?: $value), 'Lengkapi jam masuk dan pulang aktual.');
             $shift['requested_'.$key] = $original ?: $value.':00';
         }

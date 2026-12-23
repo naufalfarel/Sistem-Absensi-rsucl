@@ -357,7 +357,7 @@ export function HistoryPage({onCorrection}: {onCorrection?: () => void}) {
                 <div className="flex items-center gap-2">
                   <Calendar size={14} className="text-gray-400" />
                   <span className="text-[13px] font-semibold text-gray-800">{record.date}</span>
-                  {record.corrected && <span className="text-xs text-green-800">Koreksi HRD</span>}
+                  {record.corrected && <span className="text-xs text-green-800">Koreksi disetujui</span>}
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-gray-400">Shift {record.shift}</span>
