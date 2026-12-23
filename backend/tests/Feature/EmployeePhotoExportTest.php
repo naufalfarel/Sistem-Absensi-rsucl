@@ -239,6 +239,63 @@ class EmployeePhotoExportTest extends TestCase
         $this->assertEmpty($leftoverThumbs);
     }
 
+    public function test_zip_stream_for_469_employees_contains_all_photos_and_index(): void
+    {
+        Storage::fake('public');
+        Sanctum::actingAs(User::factory()->create(['role' => 'admin']));
+        $department = Department::create(['name' => 'Unit Uji']);
+        $photo = $this->createFakeGdImageBytes('jpg', 480, 600);
+        Storage::disk('public')->put('profiles/test.jpg', $photo);
+        for ($i = 1; $i <= 469; $i++) {
+            $user = User::factory()->create([
+                'role' => 'employee', 'name' => "Staf $i",
+                'profile_picture' => '/storage/profiles/test.jpg',
+            ]);
+            Employee::create([
+                'user_id' => $user->id, 'department_id' => $department->id,
+                'nik_ktp' => (string) (1000000000000000 + $i), 'status' => 'active',
+            ]);
+        }
+
+        $response = $this->get('/api/reports/employee-photos/export-zip');
+        $response->assertOk()->assertDownload('Foto_ID_Card_Pegawai_RSUCL.zip');
+        $path = tempnam(sys_get_temp_dir(), 'photo_stream_');
+        $out = fopen($path, 'wb');
+        $chunks = 0;
+        $zip = new \ZipArchive();
+        try {
+            ob_start(function ($chunk) use ($out, &$chunks) {
+                if ($chunk !== '') {
+                    $chunks++;
+                    fwrite($out, $chunk);
+                }
+                return '';
+            });
+            try {
+                $response->sendContent();
+            } finally {
+                ob_end_flush();
+                fclose($out);
+            }
+            $this->assertGreaterThan(1, $chunks);
+            $this->assertTrue($zip->open($path, \ZipArchive::CHECKCONS) === true);
+            $this->assertNotFalse($zip->locateName('Data_Indeks_Cetak_ID_Card.xlsx'));
+            $count = 0;
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                if (str_ends_with($zip->getNameIndex($i), '.jpg')) {
+                    $this->assertSame($photo, $zip->getFromIndex($i));
+                    $count++;
+                }
+            }
+            $this->assertSame(469, $count);
+        } finally {
+            if ($zip->filename !== '') {
+                $zip->close();
+            }
+            @unlink($path);
+        }
+    }
+
     public function test_admin_can_download_id_card_zip_archive_with_full_res_photos_and_excel_index(): void
     {
         Storage::fake('public');
@@ -336,7 +393,9 @@ class EmployeePhotoExportTest extends TestCase
             (string) $res->headers->get('content-disposition'),
         );
 
-        $zipPath = $res->getFile()->getPathname();
+        $res->assertHeader('Content-Type', 'application/zip')->assertHeader('X-Accel-Buffering', 'no');
+        $zipPath = tempnam(sys_get_temp_dir(), 'photo_zip_');
+        file_put_contents($zipPath, $res->streamedContent());
         $zip = new \ZipArchive();
         $this->assertTrue($zip->open($zipPath) === true);
 
@@ -395,7 +454,8 @@ class EmployeePhotoExportTest extends TestCase
         // Uji filter 1 unit kerja (IGD saja)
         $filteredRes = $this->get('/api/reports/employee-photos/export-zip?department_id=' . $deptIgd->id);
         $filteredRes->assertOk();
-        $filteredZipPath = $filteredRes->getFile()->getPathname();
+        $filteredZipPath = tempnam(sys_get_temp_dir(), 'photo_zip_');
+        file_put_contents($filteredZipPath, $filteredRes->streamedContent());
         $filteredZip = new \ZipArchive();
         $this->assertTrue($filteredZip->open($filteredZipPath) === true);
 

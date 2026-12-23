@@ -161,6 +161,42 @@ export class ApiError extends Error {
   }
 }
 
+// ZIP foto dari server tidak memakai komentar. Pastikan header dan penutup EOCD
+// lengkap sebelum menutup file atau mengaktifkan unduhan Blob.
+function checkPhotoZip(header: DataView, footer: DataView) {
+  if (header.byteLength < 4 || footer.byteLength < 22 ||
+      header.getUint32(0, true) !== 0x04034b50 ||
+      footer.getUint32(0, true) !== 0x06054b50 || footer.getUint16(10, true) === 0) {
+    throw new Error("ZIP foto tidak lengkap. Unduh ulang atau pilih satu unit kerja.");
+  }
+}
+
+async function savePhotoZip(body: ReadableStream<Uint8Array>, handle: FileSystemFileHandle) {
+  const header = new Uint8Array(4);
+  const footer = new Uint8Array(22);
+  let received = 0;
+  const verify = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (received < header.length) {
+        header.set(chunk.subarray(0, header.length - received), received);
+      }
+      // Potongan terakhir bisa lebih pendek dari 22 byte.
+      const tail = chunk.subarray(-footer.length);
+      footer.copyWithin(0, tail.length);
+      footer.set(tail, footer.length - tail.length);
+      received += chunk.length;
+      controller.enqueue(chunk);
+    },
+    flush() {
+      checkPhotoZip(new DataView(header.buffer), new DataView(footer.buffer));
+    },
+  });
+
+  // pipeTo membatalkan penulisan jika koneksi putus atau validasi gagal.
+  const file = await handle.createWritable();
+  await body.pipeThrough(verify).pipeTo(file);
+}
+
 /**
  * Mengunduh file terproteksi Bearer Token dari backend (Blob stream) dengan parsing Content-Disposition.
  */
@@ -176,11 +212,29 @@ async function downloadProtectedFile(
   };
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
+  const isPhotoZip = path.split("?")[0] === "/reports/employee-photos/export-zip";
+  let destination: FileSystemFileHandle | undefined;
+  if (isPhotoZip && "showSaveFilePicker" in window && typeof window.showSaveFilePicker === "function"
+      && window.top === window && typeof TransformStream !== "undefined") {
+    try {
+      destination = await window.showSaveFilePicker({
+        suggestedName: fallbackFilename,
+        types: [{ description: "ZIP Foto Pegawai", accept: { "application/zip": [".zip"] } }],
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      // Jika dialog tidak tersedia, gunakan unduhan standar browser.
+    }
+  }
+  const downloadFailed = (error: unknown): never => {
+    if (!isPhotoZip) throw error;
+    throw new Error("Unduhan ZIP foto terputus. Periksa koneksi dan coba lagi. Jika masih gagal, pilih satu unit kerja.");
+  };
   const response = await fetch(`${BASE_URL}${path}`, {
     method: "GET",
     headers,
     credentials: "include",
-  });
+  }).catch(downloadFailed);
 
   if (!response.ok) {
     let msg = defaultErrorMsg;
@@ -190,7 +244,9 @@ async function downloadProtectedFile(
     } catch {
       // Ignore non-JSON error body
     }
-    throw new Error(msg);
+    if (isPhotoZip && response.status === 401) msg = "Sesi berakhir. Silakan masuk kembali.";
+    if (isPhotoZip && response.status >= 500) msg = "Server gagal menyiapkan ZIP foto. Coba pilih satu unit kerja.";
+    throw new Error(isPhotoZip ? `${msg} (HTTP ${response.status})` : msg);
   }
 
   let filename = fallbackFilename;
@@ -205,7 +261,26 @@ async function downloadProtectedFile(
     }
   }
 
-  const blob = await response.blob();
+  if (destination && response.body) {
+    try {
+      await savePhotoZip(response.body, destination);
+      return;
+    } catch (error) {
+      if (error instanceof TypeError) downloadFailed(error);
+      if (error instanceof DOMException) {
+        throw new Error("ZIP tidak dapat disimpan. Periksa ruang kosong dan izin folder, lalu coba lagi.");
+      }
+      throw error;
+    }
+  }
+
+  const blob = await response.blob().catch(downloadFailed);
+  if (isPhotoZip) {
+    checkPhotoZip(
+      new DataView(await blob.slice(0, 4).arrayBuffer()),
+      new DataView(await blob.slice(-22).arrayBuffer()),
+    );
+  }
   const url = window.URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

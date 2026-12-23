@@ -21,6 +21,7 @@ import {
   Search,
   Camera,
   Archive,
+  Loader2,
 } from "lucide-react";
 import {
   BarChart,
@@ -78,6 +79,7 @@ export function ReportsTab() {
 
   // Indikator status ekspor file XLSX / PDF sedang berlangsung
   const [exporting, setExporting] = useState(false);
+  const [downloadingPhotos, setDownloadingPhotos] = useState(false);
 
   // Jenis laporan yang dipilih ('harian' = detil masuk-pulang, 'bulanan' = rekap kehadiran pegawai)
   const [reportType, setReportType] = useState<"harian" | "bulanan">("harian");
@@ -608,12 +610,18 @@ export function ReportsTab() {
       "Gagal mengekspor rekap foto pegawai.",
     );
 
-  const handleExportEmployeePhotoZip = () =>
-    downloadDepartmentFilteredExport(
-      "/reports/employee-photos/export-zip",
-      "Foto_ID_Card_Pegawai_RSUCL.zip",
-      "Gagal mengunduh arsip ZIP foto ID Card pegawai.",
-    );
+  const handleExportEmployeePhotoZip = async () => {
+    setDownloadingPhotos(true);
+    try {
+      await downloadDepartmentFilteredExport(
+        "/reports/employee-photos/export-zip",
+        "Foto_ID_Card_Pegawai_RSUCL.zip",
+        "Gagal mengunduh arsip ZIP foto ID Card pegawai.",
+      );
+    } finally {
+      setDownloadingPhotos(false);
+    }
+  };
 
   const handleExportVehicles = async () => {
     setExporting(true);
@@ -2466,7 +2474,11 @@ export function ReportsTab() {
                 title="Unduh arsip ZIP foto resolusi asli per unit kerja + indeks cetak ID Card"
                 className="flex-1 flex items-center justify-center gap-1 px-2.5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
-                <Archive size={11} />Foto (.ZIP)
+                {downloadingPhotos ? (
+                  <><Loader2 size={12} className="animate-spin" />Mengunduh ZIP…</>
+                ) : (
+                  <><Archive size={11} />Foto (.ZIP)</>
+                )}
               </button>
             </div>
           </div>

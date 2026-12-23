@@ -607,11 +607,15 @@ class ReportController extends Controller
         ]);
 
         $departmentId = isset($validated['department_id']) ? (int) $validated['department_id'] : null;
-        $zipPath = (new EmployeePhotoZipArchive)->build($departmentId);
-
-        return response()->download($zipPath, 'Foto_ID_Card_Pegawai_RSUCL.zip', [
-            'Content-Type' => 'application/zip',
-        ])->deleteFileAfterSend(true);
+        return response()->streamDownload(
+            fn () => (new EmployeePhotoZipArchive)->stream($departmentId),
+            'Foto_ID_Card_Pegawai_RSUCL.zip',
+            [
+                'Content-Type' => 'application/zip',
+                'Cache-Control' => 'private, no-store, no-transform',
+                'X-Accel-Buffering' => 'no',
+            ]
+        );
     }
 
     /**

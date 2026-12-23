@@ -6,8 +6,8 @@ use App\Exports\Support\ActiveEmployeeDepartmentDataset;
 use App\Exports\Support\EmployeePhotoThumbnailer;
 use Maatwebsite\Excel\Excel as ExcelWriter;
 use Maatwebsite\Excel\Facades\Excel;
-use RuntimeException;
-use ZipArchive;
+use ZipStream\CompressionMethod;
+use ZipStream\ZipStream;
 
 /**
  * Mengemas seluruh foto profil asli pegawai aktif (beresolusi penuh & orientasi EXIF benar)
@@ -16,27 +16,20 @@ use ZipArchive;
  */
 class EmployeePhotoZipArchive
 {
-    public function build(?int $departmentId = null): string
+    public function stream(?int $departmentId = null): void
     {
-        if (!class_exists(ZipArchive::class)) {
-            throw new RuntimeException('Ekstensi PHP ZipArchive tidak tersedia di server.');
+        if (function_exists('set_time_limit') && PHP_SAPI !== 'cli') {
+            @set_time_limit(300);
         }
 
         $dataset = ActiveEmployeeDepartmentDataset::build($departmentId);
         $thumbnailer = new EmployeePhotoThumbnailer();
-
-        $tempDir = storage_path('app/temp_exports');
-        if (!is_dir($tempDir)) {
-            @mkdir($tempDir, 0755, true);
-        }
-
-        $zipPath = $tempDir . DIRECTORY_SEPARATOR . 'foto_id_card_' . uniqid('', true) . '.zip';
-        $zip = new ZipArchive();
-
-        if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            throw new RuntimeException('Gagal membuat arsip ZIP foto pegawai.');
-        }
-
+        // JPEG, PNG dan XLSX sudah terkompresi. Kirim langsung tanpa arsip sementara.
+        $zip = new ZipStream(
+            defaultCompressionMethod: CompressionMethod::STORE,
+            sendHttpHeaders: false,
+            flushOutput: true,
+        );
         $usedFolderNames = [];
         $indexRows = [];
 
@@ -50,7 +43,7 @@ class EmployeePhotoZipArchive
                     'Unit Kerja'
                 );
 
-                $zip->addEmptyDir($folderName);
+                $zip->addDirectory($folderName);
                 $usedFilenamesInFolder = [];
 
                 foreach ($group['employees'] as $row) {
@@ -71,7 +64,9 @@ class EmployeePhotoZipArchive
                         $fileName = "{$safeBase}.{$ready['ext']}";
                         $zipEntryPath = "{$folderName}/{$fileName}";
 
-                        $zip->addFile($ready['path'], $zipEntryPath);
+                        $zip->addFileFromPath($zipEntryPath, $ready['path'], exactSize: filesize($ready['path']));
+                        // ZipStream sudah selesai membaca berkas hasil konversi ini.
+                        $thumbnailer->cleanup();
 
                         $indexRows[] = [
                             'folder_name'  => $folderName,
@@ -82,7 +77,7 @@ class EmployeePhotoZipArchive
                             'department'   => $row['department'],
                             'position'     => $row['position'],
                             'role_label'   => $row['role_label'],
-                            'photo_status' => 'Siap Cetak',
+                            'photo_status' => !empty($ready['original']) ? 'Foto Asli - Periksa Orientasi/Format' : 'Siap Cetak',
                         ];
                     } else {
                         $indexRows[] = [
@@ -94,26 +89,17 @@ class EmployeePhotoZipArchive
                             'department'   => $row['department'],
                             'position'     => $row['position'],
                             'role_label'   => $row['role_label'],
-                            'photo_status' => 'Belum Ada Foto',
+                            'photo_status' => $row['profile_picture'] ? 'Foto Tidak Terbaca' : 'Belum Ada Foto',
                         ];
                     }
                 }
             }
 
             $indexBinary = Excel::raw(new EmployeeIdCardIndexExport($indexRows), ExcelWriter::XLSX);
-            $zip->addFromString('Data_Indeks_Cetak_ID_Card.xlsx', $indexBinary);
-
-            $zip->close();
+            $zip->addFile('Data_Indeks_Cetak_ID_Card.xlsx', $indexBinary);
+            $zip->finish();
+        } finally {
             $thumbnailer->cleanup();
-
-            return $zipPath;
-        } catch (\Throwable $e) {
-            @$zip->close();
-            $thumbnailer->cleanup();
-            if (is_file($zipPath)) {
-                @unlink($zipPath);
-            }
-            throw $e;
         }
     }
 }

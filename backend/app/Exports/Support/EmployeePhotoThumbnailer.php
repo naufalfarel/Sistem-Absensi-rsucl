@@ -17,7 +17,7 @@ class EmployeePhotoThumbnailer
     /** @var array<string, ?array{path: string, width: int, height: int}> */
     private array $thumbnailCache = [];
 
-    /** @var array<string, ?array{path: string, ext: string}> */
+    /** @var array<string, ?array{path: string, ext: string, original?: bool}> */
     private array $printCache = [];
 
     /**
@@ -136,7 +136,7 @@ class EmployeePhotoThumbnailer
      * - PNG atau JPEG dengan orientasi normal dikembalikan langsung tanpa penurunan kualitas.
      * - WEBP / GIF / BMP atau JPEG dengan rotasi EXIF diproses ulang pada kualitas 95% (full resolution).
      *
-     * @return ?array{path: string, ext: string}
+     * @return ?array{path: string, ext: string, original?: bool}
      */
     public function preparePrintReadyFile(?string $storedProfilePicture): ?array
     {
@@ -171,28 +171,48 @@ class EmployeePhotoThumbnailer
             return $this->printCache[$sourcePath] = ['path' => $sourcePath, 'ext' => 'jpg'];
         }
 
-        // Konversi WEBP/GIF/BMP atau JPEG miring EXIF ke JPEG beresolusi penuh (95%) agar kompatibel di semua software cetak
+        // Dua bitmap HD (sumber dan hasil rotasi/konversi) bisa melampaui batas PHP.
+        // Dalam hal itu simpan foto asli utuh dan beri catatan pada indeks.
+        $ext = match ($imageType) {
+            IMAGETYPE_JPEG => 'jpg',
+            IMAGETYPE_WEBP => 'webp',
+            IMAGETYPE_GIF => 'gif',
+            IMAGETYPE_BMP => 'bmp',
+            default => null,
+        };
+        if (!$ext) {
+            return null;
+        }
+        $original = ['path' => $sourcePath, 'ext' => $ext, 'original' => true];
+        $limit = ini_parse_quantity(ini_get('memory_limit'));
+        $estimated = $imageInfo[0] * $imageInfo[1] * 12 + 16 * 1024 * 1024;
+        if (!extension_loaded('gd') || ($limit > 0 && $estimated > $limit - memory_get_usage(true))) {
+            return $original;
+        }
+
         $sourceImg = $this->createImageResource($sourcePath, $imageType);
         if (!$sourceImg) {
-            return $this->printCache[$sourcePath] = null;
+            return $original;
         }
 
         if ($imageType === IMAGETYPE_JPEG && $needsExifRotation) {
             $sourceImg = $this->applyExifOrientation($sourceImg, $sourcePath);
         }
 
-        $w = imagesx($sourceImg);
-        $h = imagesy($sourceImg);
-        $canvas = imagecreatetruecolor($w, $h);
-        if (!$canvas) {
-            imagedestroy($sourceImg);
-            return $this->printCache[$sourcePath] = null;
+        if ($imageType === IMAGETYPE_JPEG) {
+            $canvas = $sourceImg;
+        } else {
+            $w = imagesx($sourceImg);
+            $h = imagesy($sourceImg);
+            $canvas = imagecreatetruecolor($w, $h);
+            if (!$canvas) {
+                return $original;
+            }
+            $white = imagecolorallocate($canvas, 255, 255, 255);
+            imagefill($canvas, 0, 0, $white);
+            imagecopy($canvas, $sourceImg, 0, 0, 0, 0, $w, $h);
         }
-
-        $white = imagecolorallocate($canvas, 255, 255, 255);
-        imagefill($canvas, 0, 0, $white);
-        imagecopy($canvas, $sourceImg, 0, 0, 0, 0, $w, $h);
-        imagedestroy($sourceImg);
+        unset($sourceImg);
 
         $tempDir = storage_path('app/temp_exports');
         if (!is_dir($tempDir)) {
@@ -203,8 +223,9 @@ class EmployeePhotoThumbnailer
         $saved = @imagejpeg($canvas, $outPath, 95);
         imagedestroy($canvas);
 
-        if (!$saved || !is_file($outPath)) {
-            return $this->printCache[$sourcePath] = null;
+        if (!$saved || !is_file($outPath) || filesize($outPath) === 0) {
+            @unlink($outPath);
+            return $original;
         }
 
         $this->tempFiles[] = $outPath;
